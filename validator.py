@@ -1,15 +1,16 @@
-"""Dual Validator Gate: pure Python deterministic math/DB checks + qwen2.5:3b semantic audit."""
+"""Dual Validator Gate: pure Python deterministic math/DB/assembly checks + batched qwen2.5:3b semantic audit."""
 
 from __future__ import annotations
 
 import json
 import logging
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from langchain_core.prompts import ChatPromptTemplate
 
 from gpu_guard import build_chat_ollama
-from rates_db import get_rate_by_code
+from rates_db import DEFAULT_RATE_BOOK_ID, get_assembly, get_rate_book, get_rate_by_code
 from schemas import (
     BOQEstimate,
     RawCADInventory,
@@ -22,6 +23,16 @@ logger = logging.getLogger(__name__)
 
 LINE_TOLERANCE = 0.01
 TOTAL_TOLERANCE = 0.05
+AUDIT_BATCH_SIZE = 20
+NON_RETRYABLE_ERROR_CODES = frozenset({"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW"})
+
+
+def _q2(val: Decimal) -> float:
+    return float(val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _q4(val: Decimal) -> float:
+    return float(val.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
 
 def run_deterministic_validation(
@@ -29,11 +40,29 @@ def run_deterministic_validation(
     boq: BOQEstimate,
     *,
     allow_rate_override: bool = False,
+    rate_book_id: str | None = None,
+    unresolved_elements: list[str] | None = None,
 ) -> tuple[bool, list[ValidationIssue], float, float]:
-    """Run exact arithmetic, rate-DB integrity, unit alignment, and element coverage checks."""
+    """Run exact arithmetic (incl. wastage + GST modes), rate-DB integrity, assembly & coverage checks."""
     issues: list[ValidationIssue] = []
+    rb_id = rate_book_id or boq.rate_book_id or DEFAULT_RATE_BOOK_ID
+    book = get_rate_book(rb_id)
+    unresolved_set = set(unresolved_elements or [])
 
-    if inventory.elements and not boq.items:
+    # Emit non-retryable CATALOG_MISS_REVIEW issues first for out-of-catalog specialty items.
+    for el_id in sorted(unresolved_set):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="CATALOG_MISS_REVIEW",
+                message=(
+                    f"Element '{el_id}' has no credible match in rate book '{rb_id}'; "
+                    "escalated immediately for human rate assignment."
+                ),
+            )
+        )
+
+    if inventory.elements and not boq.items and not unresolved_set:
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -43,15 +72,21 @@ def run_deterministic_validation(
         )
         return False, issues, 0.0, 0.0
 
-    recomputed_subtotal = 0.0
+    recomputed_subtotal_d = Decimal("0.00")
+    recomputed_slab_tax_d = Decimal("0.00")
     covered_element_ids: set[str] = set()
+    checked_assemblies: set[str] = set()
     inventory_by_id = {el.element_id: el for el in inventory.elements}
+    cont_pct_d = Decimal(str(boq.contingency_pct))
 
     for item in boq.items:
         covered_element_ids.add(item.element_id)
+        if item.parent_element_id:
+            covered_element_ids.add(item.parent_element_id)
 
-        # 1. Exact line arithmetic: qty * unit_rate == total_price
-        expected_total = round(item.quantity * item.unit_rate, 2)
+        # 1. Exact line arithmetic: (qty + wastage_qty) * unit_rate == total_price
+        billable_qty = _q4(Decimal(str(item.quantity)) + Decimal(str(item.wastage_qty)))
+        expected_total = _q2(Decimal(str(billable_qty)) * Decimal(str(item.unit_rate)))
         if abs(expected_total - item.total_price) > LINE_TOLERANCE:
             issues.append(
                 ValidationIssue(
@@ -60,23 +95,28 @@ def run_deterministic_validation(
                     item_no=item.item_no,
                     message=(
                         f"Item {item.item_no} ({item.rate_code}): "
-                        f"{item.quantity} * {item.unit_rate} = {expected_total}, got {item.total_price}"
+                        f"{billable_qty} * {item.unit_rate} = {expected_total}, got {item.total_price}"
                     ),
                     expected=f"{expected_total:.2f}",
                     actual=f"{item.total_price:.2f}",
                 )
             )
-        recomputed_subtotal += item.total_price
+        recomputed_subtotal_d += Decimal(str(item.total_price))
 
-        # 2. Rate database integrity
-        db_row = get_rate_by_code(item.rate_code)
+        line_taxable_d = Decimal(str(item.total_price)) * (Decimal("1") + cont_pct_d / Decimal("100"))
+        recomputed_slab_tax_d += (line_taxable_d * Decimal(str(item.gst_pct)) / Decimal("100")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
+        # 2. Rate database integrity scoped to active rate_book_id
+        db_row = get_rate_by_code(item.rate_code, rate_book_id=rb_id)
         if db_row is None:
             issues.append(
                 ValidationIssue(
                     severity="error",
                     code="RATE_CODE_NOT_FOUND",
                     item_no=item.item_no,
-                    message=f"Item {item.item_no}: rate_code '{item.rate_code}' does not exist in rates.db.",
+                    message=f"Item {item.item_no}: rate_code '{item.rate_code}' does not exist in rate book '{rb_id}'.",
                 )
             )
         else:
@@ -88,7 +128,7 @@ def run_deterministic_validation(
                         item_no=item.item_no,
                         message=(
                             f"Item {item.item_no} ({item.rate_code}): unit_rate {item.unit_rate} "
-                            f"differs from rates.db rate {db_row['unit_rate']}."
+                            f"differs from '{rb_id}' rate {db_row['unit_rate']}."
                         ),
                         expected=f"{float(db_row['unit_rate']):.2f}",
                         actual=f"{item.unit_rate:.2f}",
@@ -109,24 +149,51 @@ def run_deterministic_validation(
                     )
                 )
 
-        # 3. Element unit alignment
-        src_el = inventory_by_id.get(item.element_id)
-        if src_el is not None and src_el.unit != item.unit:
-            issues.append(
-                ValidationIssue(
-                    severity="error",
-                    code="INVENTORY_UNIT_MISMATCH",
-                    item_no=item.item_no,
-                    message=(
-                        f"Item {item.item_no} ({item.element_id}): unit '{item.unit}' "
-                        f"does not match extracted element unit '{src_el.unit}'."
-                    ),
-                    expected=src_el.unit,
-                    actual=item.unit,
+        # 3. Element unit alignment (for non-expanded direct items)
+        if item.parent_element_id is None:
+            src_el = inventory_by_id.get(item.element_id)
+            if src_el is not None and src_el.unit != item.unit:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="INVENTORY_UNIT_MISMATCH",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no} ({item.element_id}): unit '{item.unit}' "
+                            f"does not match extracted element unit '{src_el.unit}'."
+                        ),
+                        expected=src_el.unit,
+                        actual=item.unit,
+                    )
                 )
-            )
+        elif item.assembly_code and item.assembly_code not in checked_assemblies:
+            checked_assemblies.add(item.assembly_code)
+            asm = get_assembly(item.assembly_code, rate_book_id=rb_id)
+            if asm is None:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="ASSEMBLY_MEMBER_MISSING",
+                        item_no=item.item_no,
+                        message=f"Assembly '{item.assembly_code}' not found in rate book '{rb_id}'.",
+                    )
+                )
+            else:
+                for mem in asm["members"]:
+                    if mem.get("child_unit_rate") is None:
+                        issues.append(
+                            ValidationIssue(
+                                severity="error",
+                                code="ASSEMBLY_MEMBER_MISSING",
+                                item_no=item.item_no,
+                                message=(
+                                    f"Assembly '{item.assembly_code}' references missing child "
+                                    f"'{mem['child_rate_code']}' in '{rb_id}'."
+                                ),
+                            )
+                        )
 
-    recomputed_subtotal = round(recomputed_subtotal, 2)
+    recomputed_subtotal = _q2(recomputed_subtotal_d)
     if abs(recomputed_subtotal - boq.subtotal) > TOTAL_TOLERANCE:
         issues.append(
             ValidationIssue(
@@ -138,7 +205,7 @@ def run_deterministic_validation(
             )
         )
 
-    expected_contingency = round(recomputed_subtotal * (boq.contingency_pct / 100.0), 2)
+    expected_contingency = _q2(Decimal(str(recomputed_subtotal)) * cont_pct_d / Decimal("100"))
     if abs(expected_contingency - boq.contingency_amount) > TOTAL_TOLERANCE:
         issues.append(
             ValidationIssue(
@@ -153,23 +220,30 @@ def run_deterministic_validation(
             )
         )
 
-    taxable_base = recomputed_subtotal + expected_contingency
-    expected_tax = round(taxable_base * (boq.tax_pct / 100.0), 2)
+    taxable_base = _q2(Decimal(str(recomputed_subtotal)) + Decimal(str(expected_contingency)))
+    gst_mode = boq.gst_mode or (book["gst_mode"] if book else "flat")
+    if gst_mode == "category_slab":
+        expected_tax = _q2(recomputed_slab_tax_d)
+    else:
+        expected_tax = _q2(Decimal(str(taxable_base)) * Decimal(str(boq.tax_pct)) / Decimal("100"))
+
     if abs(expected_tax - boq.tax_amount) > TOTAL_TOLERANCE:
         issues.append(
             ValidationIssue(
                 severity="error",
                 code="MATH_TAX_MISMATCH",
                 message=(
-                    f"Tax mismatch: {boq.tax_pct}% of {taxable_base:.2f} "
-                    f"is {expected_tax:.2f}, got {boq.tax_amount:.2f}."
+                    f"Tax mismatch ({gst_mode}): expected {expected_tax:.2f} on base {taxable_base:.2f}, "
+                    f"got {boq.tax_amount:.2f}."
                 ),
                 expected=f"{expected_tax:.2f}",
                 actual=f"{boq.tax_amount:.2f}",
             )
         )
 
-    recomputed_grand_total = round(recomputed_subtotal + expected_contingency + expected_tax, 2)
+    recomputed_grand_total = _q2(
+        Decimal(str(recomputed_subtotal)) + Decimal(str(expected_contingency)) + Decimal(str(expected_tax))
+    )
     if abs(recomputed_grand_total - boq.grand_total) > TOTAL_TOLERANCE:
         issues.append(
             ValidationIssue(
@@ -184,9 +258,9 @@ def run_deterministic_validation(
             )
         )
 
-    # 4. Element coverage check
+    # 4. Element coverage check (skip elements already escalated via CATALOG_MISS_REVIEW)
     for el in inventory.elements:
-        if el.element_id not in covered_element_ids:
+        if el.element_id not in covered_element_ids and el.element_id not in unresolved_set:
             issues.append(
                 ValidationIssue(
                     severity="error",
@@ -222,17 +296,17 @@ AUDIT_PROMPT = ChatPromptTemplate.from_messages(
     [
         (
             "system",
-            "You are a senior Quantity Surveyor auditing a draft Bill of Quantities (BOQ). "
+            "You are a senior Quantity Surveyor auditing a draft Bill of Quantities (BOQ) batch. "
             "Pure-Python math already verified qty * unit_rate == total_price. "
             "Audit ONLY for domain plausibility: double-counted walls, obvious missing openings, "
             "unrealistic room quantities, or unit-vs-element mismatches. "
-            "If the BOQ looks reasonable, return audit_passed=true with an empty issues list. "
+            "If the batch looks reasonable, return audit_passed=true with an empty issues list. "
             "Return concise, strictly structured JSON.",
         ),
         (
             "human",
-            "RAW INVENTORY:\n{inventory_json}\n\nDRAFT BOQ:\n{boq_json}\n\n"
-            "Return your audit assessment.",
+            "BATCH {batch_idx}/{batch_total}\nRAW INVENTORY:\n{inventory_json}\n\n"
+            "DRAFT BOQ ITEMS:\n{boq_json}\n\nReturn your audit assessment.",
         ),
     ]
 )
@@ -241,66 +315,95 @@ AUDIT_PROMPT = ChatPromptTemplate.from_messages(
 def run_llm_semantic_audit(
     inventory: RawCADInventory,
     boq: BOQEstimate,
+    *,
+    batch_size: int = AUDIT_BATCH_SIZE,
 ) -> SemanticAuditResult:
-    """Run lightweight qwen2.5:3b semantic audit (only called after deterministic math passes)."""
-    compact_inv = {
-        "drawing_type": inventory.drawing_type,
-        "units_detected": inventory.units_detected,
-        "warnings": inventory.warnings[:5],
-        "elements": [
-            {
-                "id": el.element_id,
-                "cat": el.category,
-                "sub": el.subtype,
-                "qty": el.quantity,
-                "unit": el.unit,
-                "conf": el.confidence,
-            }
-            for el in inventory.elements[:25]
-        ],
-    }
-    compact_boq = {
-        "currency": boq.currency,
-        "subtotal": boq.subtotal,
-        "grand_total": boq.grand_total,
-        "items": [
-            {
-                "no": it.item_no,
-                "el": it.element_id,
-                "code": it.rate_code,
-                "qty": it.quantity,
-                "unit": it.unit,
-                "rate": it.unit_rate,
-                "total": it.total_price,
-            }
-            for it in boq.items[:25]
-        ],
-    }
-    try:
-        llm = build_chat_ollama(temperature=0.0)
-        chain = AUDIT_PROMPT | llm.with_structured_output(SemanticAuditResult, method="json_schema")
-        result = chain.invoke(
-            {
-                "inventory_json": json.dumps(compact_inv, separators=(",", ":")),
-                "boq_json": json.dumps(compact_boq, separators=(",", ":")),
-            }
-        )
-        if isinstance(result, SemanticAuditResult):
-            return result
-        return SemanticAuditResult(audit_passed=True, summary="Audit returned non-typed response; defaulted to pass.")
-    except Exception as exc:
-        logger.warning("LLM semantic audit fallback (non-fatal): %s", exc)
-        return SemanticAuditResult(
-            audit_passed=True,
-            issues=[
+    """Run batched sequential qwen2.5:3b semantic audit across ALL BOQ items (no [:25] truncation)."""
+    chunk_sz = max(1, int(batch_size))
+    items = boq.items
+    if not items:
+        return SemanticAuditResult(audit_passed=True, summary="No items to semantically audit.")
+
+    inv_by_id = {el.element_id: el for el in inventory.elements}
+    chunks = [items[i : i + chunk_sz] for i in range(0, len(items), chunk_sz)]
+    all_issues: list[ValidationIssue] = []
+    summaries: list[str] = []
+    overall_ok = True
+
+    llm = build_chat_ollama(temperature=0.0)
+    chain = AUDIT_PROMPT | llm.with_structured_output(SemanticAuditResult, method="json_schema")
+
+    for idx, chunk in enumerate(chunks, start=1):
+        referenced_ids: list[str] = []
+        for it in chunk:
+            el_key = it.parent_element_id or it.element_id
+            if el_key not in referenced_ids:
+                referenced_ids.append(el_key)
+
+        compact_inv = {
+            "drawing_type": inventory.drawing_type,
+            "units_detected": inventory.units_detected,
+            "elements": [
+                {
+                    "id": inv_by_id[eid].element_id,
+                    "cat": inv_by_id[eid].category,
+                    "sub": inv_by_id[eid].subtype,
+                    "qty": inv_by_id[eid].quantity,
+                    "unit": inv_by_id[eid].unit,
+                }
+                for eid in referenced_ids
+                if eid in inv_by_id
+            ],
+        }
+        compact_boq = {
+            "currency": boq.currency,
+            "rate_book_id": boq.rate_book_id,
+            "items": [
+                {
+                    "no": it.item_no,
+                    "el": it.element_id,
+                    "code": it.rate_code,
+                    "qty": it.quantity,
+                    "unit": it.unit,
+                    "rate": it.unit_rate,
+                    "total": it.total_price,
+                }
+                for it in chunk
+            ],
+        }
+        try:
+            result = chain.invoke(
+                {
+                    "batch_idx": idx,
+                    "batch_total": len(chunks),
+                    "inventory_json": json.dumps(compact_inv, separators=(",", ":")),
+                    "boq_json": json.dumps(compact_boq, separators=(",", ":")),
+                }
+            )
+            if isinstance(result, SemanticAuditResult):
+                if not result.audit_passed or any(i.severity == "error" for i in result.issues):
+                    overall_ok = False
+                all_issues.extend(result.issues)
+                if result.summary:
+                    summaries.append(f"B{idx}: {result.summary}")
+        except Exception as exc:
+            logger.warning("LLM semantic audit batch %d/%d fallback (non-fatal): %s", idx, len(chunks), exc)
+            all_issues.append(
                 ValidationIssue(
                     severity="warning",
                     code="AUDIT_LLM_FALLBACK",
-                    message=f"Semantic LLM audit skipped due to parse/runtime error: {exc}",
+                    message=f"Semantic audit batch {idx}/{len(chunks)} skipped due to runtime error: {exc}",
                 )
-            ],
-            summary="Deterministic math passed; semantic LLM audit fell back cleanly.",
-        )
+            )
+            summaries.append(f"B{idx}: fallback")
+
+    return SemanticAuditResult(
+        audit_passed=overall_ok,
+        issues=all_issues,
+        summary=" | ".join(summaries) or (
+            f"Audited {len(items)} items across {len(chunks)} batch(es)."
+        ),
+    )
 
 
 def validate_boq(
@@ -309,14 +412,19 @@ def validate_boq(
     *,
     run_llm_audit: bool = True,
     allow_rate_override: bool = False,
+    rate_book_id: str | None = None,
+    unresolved_elements: list[str] | None = None,
 ) -> ValidationReport:
-    """Execute the full Validator Gate: pure Python math checks first, then optional LLM audit."""
+    """Execute the full Validator Gate: pure Python checks first, then optional batched LLM audit."""
     math_passed, issues, recomputed_sub, recomputed_grand = run_deterministic_validation(
-        inventory, boq, allow_rate_override=allow_rate_override
+        inventory,
+        boq,
+        allow_rate_override=allow_rate_override,
+        rate_book_id=rate_book_id,
+        unresolved_elements=unresolved_elements,
     )
 
     if not math_passed:
-        # Save GTX 1650 VRAM/latency by skipping semantic audit when arithmetic already failed.
         return ValidationReport(
             math_passed=False,
             llm_audit_passed=False,
@@ -353,8 +461,28 @@ def validate_boq(
     )
 
 
+def extract_failing_item_nos(report: ValidationReport | dict[str, Any]) -> list[int]:
+    """Return sorted unique line item numbers carrying blocking errors for diff-only retries."""
+    parsed = report if isinstance(report, ValidationReport) else ValidationReport.model_validate(report)
+    nums = {
+        int(issue.item_no)
+        for issue in parsed.issues
+        if issue.severity == "error" and issue.item_no is not None
+    }
+    return sorted(nums)
+
+
+def has_non_retryable_error(report: ValidationReport | dict[str, Any]) -> bool:
+    """Return True if validation contains a fail-fast non-retryable HITL escalation code."""
+    parsed = report if isinstance(report, ValidationReport) else ValidationReport.model_validate(report)
+    return any(
+        issue.severity == "error" and issue.code in NON_RETRYABLE_ERROR_CODES
+        for issue in parsed.issues
+    )
+
+
 def format_validation_errors(report: ValidationReport) -> list[str]:
-    """Produce concise actionable error messages injected back into retry prompts."""
+    """Produce concise actionable error messages injected back into diff-only retry prompts."""
     lines: list[str] = []
     for issue in report.issues:
         if issue.severity == "error":

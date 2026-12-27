@@ -1,4 +1,4 @@
-"""LangGraph master StateGraph orchestrating intake, Deep Agent BOQ, validation, retries, and HITL.
+"""LangGraph master StateGraph orchestrating intake, partitioned Deep Agent BOQ, diff-only retries, and HITL.
 
 Checkpointer:
   - Default: MemorySaver()
@@ -26,6 +26,7 @@ from langgraph.graph import END, START, StateGraph
 from boq_agent import run_boq_estimator
 from gpu_guard import flush_cuda_cache, get_vram_snapshot
 from intake_chain import intake_chain
+from rates_db import DEFAULT_RATE_BOOK_ID, get_rate_book, list_rate_books
 from schemas import (
     BOQEstimate,
     BOQWorkflowState,
@@ -33,7 +34,12 @@ from schemas import (
     IntakeRequest,
     RawCADInventory,
 )
-from validator import format_validation_errors, validate_boq
+from validator import (
+    extract_failing_item_nos,
+    format_validation_errors,
+    has_non_retryable_error,
+    validate_boq,
+)
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -74,22 +80,37 @@ def _run_boq_estimator_node(state: BOQWorkflowState) -> dict[str, Any]:
     if prior_errors:
         retry_count += 1
 
+    rate_book_id = state.get("rate_book_id", DEFAULT_RATE_BOOK_ID)
+    repair_item_nos = state.get("repair_target_item_nos", []) if prior_errors else []
+    existing_boq = state.get("boq_draft") if prior_errors else None
+
     out = run_boq_estimator(
         inv,
         project_name=state.get("project_name", "CAD-to-BOQ Project"),
-        currency=state.get("currency", os.getenv("DEFAULT_CURRENCY", "INR")),
+        currency=state.get("currency"),
         validation_errors=prior_errors,
         retry_count=retry_count,
         force_math_fault_once=bool(state.get("force_math_fault_once", False)),
+        rate_book_id=rate_book_id,
+        expand_assemblies=bool(state.get("expand_assemblies", False)),
+        enable_wastage=bool(state.get("enable_wastage", False)),
+        partition_max_items=int(state.get("partition_max_items", 12)),
+        existing_boq=existing_boq,
+        repair_item_nos=repair_item_nos,
     )
     vram = flush_cuda_cache(stage=f"post_boq_estimator_retry_{retry_count}")
+    unresolved_count = len(out.get("unresolved_elements") or [])
+    part_count = len(out.get("partitions") or [])
     return {
         **out,
         "retry_count": retry_count,
         "vram_peaks_mb": [vram],
         "execution_log": [
-            f"boq_estimator_node: mode={out['agent_mode']}, retry={retry_count}, "
-            f"items={len(out['boq_draft']['items'])}, todos={len(out['agent_todos'])}"
+            f"boq_estimator_node: mode={out['agent_mode']}, fallback={out.get('agent_fallback_used', False)}, "
+            f"steps={out.get('agent_steps', 0)}, book={rate_book_id}, "
+            f"partitions={part_count}, retry={retry_count}, "
+            f"items={len(out['boq_draft']['items'])}, unresolved={unresolved_count}, "
+            f"todos={len(out['agent_todos'])}"
         ],
     }
 
@@ -100,30 +121,34 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
     decision = state.get("human_decision") or {}
     allow_override = decision.get("action") == "override_items"
     skip_audit = bool(state.get("skip_llm_audit", False))
+    rate_book_id = state.get("rate_book_id") or boq.rate_book_id or DEFAULT_RATE_BOOK_ID
+    unresolved = state.get("unresolved_elements") or []
 
     report = validate_boq(
         inv,
         boq,
         run_llm_audit=not skip_audit,
         allow_rate_override=allow_override,
+        rate_book_id=rate_book_id,
+        unresolved_elements=unresolved,
     )
     errors = format_validation_errors(report)
+    repair_item_nos = extract_failing_item_nos(report)
     retry_count = int(state.get("retry_count", 0))
     max_retries = int(state.get("max_retries", int(os.getenv("MAX_RETRIES", "2"))))
-    non_retryable = any(
-        i.code == "SCALE_UNKNOWN_REVIEW" and i.severity == "error" for i in report.issues
-    )
+    non_retryable = has_non_retryable_error(report)
     needs_hitl = (not report.passed) and (non_retryable or retry_count >= max_retries)
     vram = get_vram_snapshot(stage="post_validator_node")
 
     return {
         "validation_report": report.model_dump(),
         "validation_errors": errors,
+        "repair_target_item_nos": repair_item_nos,
         "requires_human_approval": needs_hitl,
         "vram_peaks_mb": [vram],
         "execution_log": [
             f"validator_node: math={report.math_passed}, llm_audit={report.llm_audit_passed}, "
-            f"passed={report.passed}, errors={len(errors)}, hitl={needs_hitl}"
+            f"passed={report.passed}, errors={len(errors)}, diff_items={repair_item_nos}, hitl={needs_hitl}"
         ],
     }
 
@@ -142,9 +167,12 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
     if decision.action == "override_items" and decision.override_boq is not None:
         updates["boq_draft"] = decision.override_boq.model_dump()
         updates["validation_errors"] = []
+        updates["repair_target_item_nos"] = []
+        updates["unresolved_elements"] = []
     elif decision.action == "reestimate":
         updates["retry_count"] = 0
         updates["validation_errors"] = []
+        updates["repair_target_item_nos"] = []
     elif decision.action == "reject":
         updates["final_status"] = "rejected"
     return updates
@@ -163,11 +191,19 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         "thread_id": thread_id,
         "project_name": boq.project_name,
         "currency": boq.currency,
+        "rate_book_id": boq.rate_book_id,
+        "gst_mode": boq.gst_mode,
+        "wastage_enabled": boq.wastage_enabled,
+        "assemblies_expanded": boq.assemblies_expanded,
+        "partition_count": boq.partition_count,
         "final_status": "approved",
         "boq": boq.model_dump(),
         "validation_report": state.get("validation_report"),
         "human_decision": state.get("human_decision"),
         "agent_todos": state.get("agent_todos", []),
+        "agent_fallback_used": bool(state.get("agent_fallback_used", False)),
+        "agent_steps": int(state.get("agent_steps", 0)),
+        "partition_telemetry": state.get("partition_telemetry", []),
         "retry_count": int(state.get("retry_count", 0)),
     }
     json_path.write_text(json.dumps(json_payload, indent=2), encoding="utf-8")
@@ -207,14 +243,17 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         writer.writerow(
             ["", "", "", f"CONTINGENCY ({boq.contingency_pct}%)", "", "", "", "", boq.contingency_amount, boq.currency]
         )
-        writer.writerow(["", "", "", f"GST/TAX ({boq.tax_pct}%)", "", "", "", "", boq.tax_amount, boq.currency])
+        writer.writerow(
+            ["", "", "", f"GST/TAX ({boq.tax_pct}% - {boq.gst_mode})", "", "", "", "", boq.tax_amount, boq.currency]
+        )
         writer.writerow(["", "", "", "GRAND TOTAL", "", "", "", "", boq.grand_total, boq.currency])
 
     return {
         "final_status": "approved",
         "output_artifacts": {"json": str(json_path), "csv": str(csv_path)},
         "execution_log": [
-            f"finalize_node: approved grand_total={boq.grand_total:.2f} {boq.currency} -> {json_path.name}"
+            f"finalize_node: approved grand_total={boq.grand_total:.2f} {boq.currency} "
+            f"(book={boq.rate_book_id}) -> {json_path.name}"
         ],
     }
 
@@ -225,7 +264,7 @@ def _route_after_validator(
     report = state.get("validation_report") or {}
     if report.get("passed", False):
         return "finalize_node"
-    # Non-retryable ambiguity (e.g., missing drawing scale/units) escalates immediately to HITL.
+    # Non-retryable ambiguity (SCALE_UNKNOWN_REVIEW / CATALOG_MISS_REVIEW) escalates immediately to HITL.
     if state.get("requires_human_approval", False):
         return "human_approval"
     retry_count = int(state.get("retry_count", 0))
@@ -308,8 +347,16 @@ def run_boq_workflow(
     run_vision: bool = True,
     force_math_fault_once: bool = False,
     skip_llm_audit: bool = False,
+    rate_book_id: str = DEFAULT_RATE_BOOK_ID,
+    expand_assemblies: bool = False,
+    enable_wastage: bool = False,
+    partition_max_items: int = 12,
 ) -> dict[str, Any]:
     """Synchronously execute master_graph and return state + next paused nodes."""
+    if get_rate_book(rate_book_id) is None:
+        available = [b["rate_book_id"] for b in list_rate_books()]
+        raise ValueError(f"Unknown rate_book_id '{rate_book_id}'. Available: {available}")
+
     graph = get_master_graph()
     tid = thread_id or f"boq-{uuid.uuid4().hex[:10]}"
     config = {"configurable": {"thread_id": tid}}
@@ -321,6 +368,14 @@ def run_boq_workflow(
         "run_vision": run_vision,
         "force_math_fault_once": force_math_fault_once,
         "skip_llm_audit": skip_llm_audit,
+        "rate_book_id": rate_book_id,
+        "expand_assemblies": expand_assemblies,
+        "enable_wastage": enable_wastage,
+        "partition_max_items": partition_max_items,
+        "partitions": [],
+        "repair_target_item_nos": [],
+        "unresolved_elements": [],
+        "catalog_miss_hints": {},
         "retry_count": 0,
         "max_retries": int(os.getenv("MAX_RETRIES", "2")),
         "requires_human_approval": False,

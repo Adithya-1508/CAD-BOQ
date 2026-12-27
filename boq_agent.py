@@ -1,11 +1,18 @@
-"""Deep Agents autonomous BOQ Estimator Subagent.
+"""Deep Agents autonomous BOQ Estimator Subagent (Feature 001 upgraded).
 
-Uses:
-  - deepagents.create_deep_agent()
-  - StateBackend() virtual filesystem (ephemeral, isolated per thread)
-  - TodoListMiddleware() explicitly attached (verified absent by default in deepagents 0.7.56)
-  - Compact @tool bindings from rates_db.py
-  - Single qwen2.5:3b model tuned for GTX 1650 (4GB VRAM)
+Key architectural guarantees:
+  - ZERO arithmetic performed by qwen2.5:3b: LLM emits mapping-only BOQSelectionDraft
+    (element_id, rate_code, quantity, unit, notes, unresolved). Pure Python (Decimal
+    ROUND_HALF_UP) computes wastage, line totals, GST (flat or category_slab), contingency,
+    subtotals, and grand totals.
+  - Deterministic trade/zone map-reduce partitioning sized for num_ctx=4096 (sequential
+    execution, pure Python merge & cross-footing).
+  - Diff-only repair loops: retries send ONLY failing BOQLineItem subsets and patch
+    repaired items back without mutating passing items.
+  - Fail-fast catalog miss escalation: out-of-catalog specialty items emit
+    unresolved_elements + catalog_miss_hints (no silent fallback to OTHER-MISC).
+  - Preserves create_deep_agent() + StateBackend() + explicit TodoListMiddleware()
+    (verified absent by default in deepagents==0.7.56).
 """
 
 from __future__ import annotations
@@ -15,36 +22,79 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
 from dotenv import load_dotenv
 from langchain.agents.middleware import TodoListMiddleware
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.prompts import ChatPromptTemplate
 
 from gpu_guard import build_chat_ollama
-from rates_db import RATE_TOOLS, find_best_rate, get_rate_by_code
-from schemas import BOQEstimate, BOQLineItem, RawCADInventory
+from rates_db import (
+    DEFAULT_RATE_BOOK_ID,
+    RATE_TOOLS,
+    find_assembly_for_element,
+    find_best_rate,
+    find_exact_rate,
+    get_assembly,
+    get_catalog_hints,
+    get_rate_book,
+    get_rate_by_code,
+    prefetch_shortlist,
+)
+from schemas import (
+    BOQEstimate,
+    BOQLineItem,
+    BOQLineSelection,
+    BOQPartition,
+    BOQSelectionDraft,
+    ExtractedElement,
+    RawCADInventory,
+)
 
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-BOQ_ESTIMATOR_PROMPT = """You are an autonomous Quantity Surveyor BOQ Estimator.
-You work with a virtual filesystem and a local SQLite rate database (rates.db).
-Rules for every run:
-1. Call `write_todos` ONCE to create a short checklist (lookup rates -> map items -> write draft -> summarize).
-2. Read `/workspace/raw_inventory.json` (and `/workspace/validation_errors.json` if present).
-3. Use `search_rate_catalog` or `lookup_material_rate` to fetch exact `rate_code`, `unit`, and `unit_rate` values from rates.db.
-4. For each element, compute `total_price = round(quantity * unit_rate, 2)`.
-5. Compute:
-   - `subtotal` = sum of all `total_price`
-   - `contingency_amount` = round(subtotal * 0.05, 2)  (5%)
-   - `tax_amount` = round((subtotal + contingency_amount) * 0.18, 2)  (18% GST)
-   - `grand_total` = round(subtotal + contingency_amount + tax_amount, 2)
-6. Write the final JSON object to `/workspace/boq_draft.json` using `write_file`.
-7. Mark your todos completed and reply with a concise 2-line summary.
-Do NOT invent rate codes that are not returned by the rate tools. Keep tool calls minimal and precise."""
+_TRADE_ORDER: dict[str, int] = {
+    "wall": 0,
+    "slab": 1,
+    "room": 2,
+    "flooring": 3,
+    "ceiling": 4,
+    "door": 5,
+    "window": 6,
+    "fixture": 7,
+    "other": 8,
+}
+
+BOQ_ESTIMATOR_PROMPT = """You are a fast, exact Quantity Surveyor BOQ Mapping Agent.
+Every element ALREADY includes a pre-fetched FTS5 top-3 candidate shortlist in the prompt.
+STRICT LOW-STEP RULES:
+1. Call `write_todos` ONCE with a short 2-step plan (`Map shortlist -> Emit JSON`). Do NOT call `write_todos` again or do per-item updates.
+2. Do NOT call `read_file` or `write_file` — the batch and shortlist are already in the prompt.
+3. Do NOT call per-item search tools when candidates are already listed. Call `batch_search_rate_catalog` AT MOST ONCE only if an element has `candidates: []` or an ambiguous match.
+4. NEVER compute prices, totals, GST, wastage, or subtotals. Pure Python calculates ALL arithmetic.
+5. For every element, reply DIRECTLY with ONE fenced JSON object matching BOQSelectionDraft:
+```json
+{"partition_id": "P-001", "selections": [{"element_id": "W-001", "rate_code": "WALL-BRK-200", "quantity": 60.0, "unit": "m2", "notes": "from shortlist", "confidence": 0.95, "unresolved": false}], "assumptions": []}
+```
+6. Allowed keys inside each selection item: ONLY `element_id`, `rate_code`, `quantity`, `unit`, `notes`, `confidence`, `unresolved`.
+7. If an element has `candidates: []` and `batch_search_rate_catalog` finds no compatible rate, set `"rate_code": "UNRESOLVED"` and `"unresolved": true`. NEVER invent a rate code or substitute `OTHER-MISC`."""
+
+
+def _dec(value: Any) -> Decimal:
+    return Decimal(str(value))
+
+
+def _q2(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _q4(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
 
 def _make_virtual_file(content: str) -> dict[str, Any]:
@@ -91,56 +141,346 @@ def _extract_json_block(text: str) -> dict[str, Any] | None:
         return None
 
 
-def _build_deterministic_boq(
+def _require_rate_book(rate_book_id: str) -> dict[str, Any]:
+    book = get_rate_book(rate_book_id)
+    if book is None:
+        raise ValueError(f"Unknown rate_book_id: {rate_book_id}")
+    return book
+
+
+def _dedupe_elements(elements: list[ExtractedElement]) -> list[ExtractedElement]:
+    """Deterministically deduplicate duplicate CAD element_ids (first occurrence wins)."""
+    seen_ids: set[str] = set()
+    unique: list[ExtractedElement] = []
+    for el in elements:
+        if el.element_id in seen_ids:
+            logger.warning("Duplicate element_id '%s' skipped to prevent double-billing.", el.element_id)
+            continue
+        seen_ids.add(el.element_id)
+        unique.append(el)
+    return unique
+
+
+def partition_inventory(
     inventory: RawCADInventory,
-    project_name: str,
-    currency: str,
+    max_items: int = 12,
+) -> list[tuple[BOQPartition, list[ExtractedElement]]]:
+    """Deterministically partition inventory by (trade, zone) capped at max_items per batch."""
+    limit = max(1, int(max_items))
+    unique_elements = _dedupe_elements(inventory.elements)
+
+    if len(unique_elements) <= limit:
+        ordered = sorted(
+            unique_elements,
+            key=lambda e: (_TRADE_ORDER.get(e.category, 99), e.zone, e.element_id),
+        )
+        part = BOQPartition(
+            partition_id="P-001",
+            trade="mixed",
+            zone="ALL",
+            element_ids=[e.element_id for e in ordered],
+            element_count=len(ordered),
+        )
+        return [(part, ordered)]
+
+    groups: dict[tuple[str, str], list[ExtractedElement]] = {}
+    for el in unique_elements:
+        key = (el.category, el.zone or "DEFAULT")
+        groups.setdefault(key, []).append(el)
+
+    sorted_keys = sorted(groups.keys(), key=lambda k: (_TRADE_ORDER.get(k[0], 99), k[1]))
+    partitions: list[tuple[BOQPartition, list[ExtractedElement]]] = []
+    seq = 1
+    for trade, zone in sorted_keys:
+        els = sorted(groups[(trade, zone)], key=lambda e: e.element_id)
+        for offset in range(0, len(els), limit):
+            chunk = els[offset : offset + limit]
+            part = BOQPartition(
+                partition_id=f"P-{seq:03d}",
+                trade=trade,  # type: ignore[arg-type]
+                zone=zone,
+                element_ids=[e.element_id for e in chunk],
+                element_count=len(chunk),
+            )
+            partitions.append((part, chunk))
+            seq += 1
+    return partitions
+
+
+def _recompute_totals(
+    items: list[BOQLineItem],
     *,
+    book: dict[str, Any],
     contingency_pct: float = 5.0,
-    tax_pct: float = 18.0,
-) -> BOQEstimate:
-    """Deterministic DB-backed BOQ builder used to reconcile or repair 3B drafts."""
+) -> tuple[list[BOQLineItem], float, float, float, float, float]:
+    """Deterministically cross-foot line items, contingency, GST (flat or category_slab), and grand total."""
+    cont_pct = _dec(contingency_pct)
+    gst_mode = book["gst_mode"]
+    default_gst_pct = _dec(book["default_gst_pct"])
+
+    subtotal_d = Decimal("0.00")
+    recomputed_items: list[BOQLineItem] = []
+
+    for idx, item in enumerate(items, start=1):
+        subtotal_d += _dec(item.total_price)
+        recomputed_items.append(item.model_copy(update={"item_no": idx}))
+
+    subtotal_d = subtotal_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    contingency_d = (subtotal_d * cont_pct / Decimal("100")).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    taxable_base_d = subtotal_d + contingency_d
+
+    if gst_mode == "category_slab":
+        tax_sum_d = Decimal("0.00")
+        final_items: list[BOQLineItem] = []
+        for item in recomputed_items:
+            line_taxable = _dec(item.total_price) * (Decimal("1") + cont_pct / Decimal("100"))
+            item_gst = (line_taxable * _dec(item.gst_pct) / Decimal("100")).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            tax_sum_d += item_gst
+            final_items.append(item.model_copy(update={"gst_amount": float(item_gst)}))
+        tax_d = tax_sum_d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        effective_tax_pct = (
+            _q2(tax_d * Decimal("100") / taxable_base_d) if taxable_base_d > 0 else 0.0
+        )
+        recomputed_items = final_items
+    else:
+        tax_d = (taxable_base_d * default_gst_pct / Decimal("100")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        effective_tax_pct = float(default_gst_pct)
+        final_items = []
+        for item in recomputed_items:
+            line_taxable = _dec(item.total_price) * (Decimal("1") + cont_pct / Decimal("100"))
+            item_gst = (line_taxable * default_gst_pct / Decimal("100")).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            final_items.append(
+                item.model_copy(update={"gst_pct": float(default_gst_pct), "gst_amount": float(item_gst)})
+            )
+        recomputed_items = final_items
+
+    grand_d = (subtotal_d + contingency_d + tax_d).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return (
+        recomputed_items,
+        float(subtotal_d),
+        float(contingency_d),
+        effective_tax_pct,
+        float(tax_d),
+        float(grand_d),
+    )
+
+
+def _price_single_rate(
+    *,
+    item_no: int,
+    element_id: str,
+    rate_row: dict[str, Any],
+    category: str,
+    quantity: float,
+    zone: str,
+    book: dict[str, Any],
+    wastage_on: bool,
+    source_note: str,
+    parent_element_id: str | None = None,
+    assembly_code: str | None = None,
+) -> BOQLineItem:
+    qty_d = _dec(quantity)
+    raw_wastage_pct = _dec(rate_row.get("wastage_pct", 0.0)) if wastage_on else Decimal("0")
+    wastage_qty_d = (qty_d * raw_wastage_pct / Decimal("100")).quantize(
+        Decimal("0.0001"), rounding=ROUND_HALF_UP
+    )
+    billable_qty_d = (qty_d + wastage_qty_d).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    unit_rate_d = _dec(rate_row["unit_rate"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total_d = (billable_qty_d * unit_rate_d).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    gst_pct = (
+        float(rate_row.get("gst_pct", book["default_gst_pct"]))
+        if book["gst_mode"] == "category_slab"
+        else float(book["default_gst_pct"])
+    )
+
+    return BOQLineItem(
+        item_no=item_no,
+        element_id=element_id,
+        rate_code=rate_row["rate_code"],
+        description=rate_row["description"],
+        category=category,  # type: ignore[arg-type]
+        unit=rate_row["unit"],
+        quantity=float(qty_d),
+        unit_rate=float(unit_rate_d),
+        total_price=float(total_d),
+        source_note=source_note,
+        wastage_pct=float(raw_wastage_pct),
+        wastage_qty=float(wastage_qty_d),
+        gst_pct=gst_pct,
+        gst_amount=0.0,
+        parent_element_id=parent_element_id,
+        assembly_code=assembly_code,
+        rate_book_id=book["rate_book_id"],
+        zone=zone,
+    )
+
+
+def compute_boq_from_selections(
+    selections: list[BOQLineSelection],
+    inventory: RawCADInventory,
+    *,
+    project_name: str,
+    currency: str | None = None,
+    rate_book_id: str = DEFAULT_RATE_BOOK_ID,
+    expand_assemblies: bool = False,
+    enable_wastage: bool = False,
+    contingency_pct: float = 5.0,
+    partition_count: int = 1,
+) -> tuple[BOQEstimate, list[str], dict[str, list[dict[str, Any]]]]:
+    """Pure Python deterministic costing engine turning mapping selections into a verified BOQEstimate.
+
+    Returns (boq_estimate, unresolved_elements, catalog_miss_hints).
+    """
+    book = _require_rate_book(rate_book_id)
+    effective_currency = currency or book["currency"]
+    wastage_on = bool(enable_wastage or book["wastage_enabled"])
+
+    selection_by_el: dict[str, BOQLineSelection] = {sel.element_id: sel for sel in selections}
     items: list[BOQLineItem] = []
-    subtotal = 0.0
-    for idx, el in enumerate(inventory.elements, start=1):
-        rate_row = find_best_rate(el.category, el.subtype, el.unit)
+    unresolved_elements: list[str] = []
+    catalog_miss_hints: dict[str, list[dict[str, Any]]] = {}
+    any_assembly_expanded = False
+
+    ordered_elements = sorted(
+        _dedupe_elements(inventory.elements),
+        key=lambda e: (_TRADE_ORDER.get(e.category, 99), e.zone, e.element_id),
+    )
+
+    for el in ordered_elements:
+        sel = selection_by_el.get(el.element_id)
+
+        # Optional composite assembly expansion (e.g. 115mm_brick_wall -> brick + plaster + paint)
+        if expand_assemblies:
+            asm = None
+            if sel is not None and not sel.unresolved and sel.rate_code.upper().startswith("ASM-"):
+                asm = get_assembly(sel.rate_code, rate_book_id=rate_book_id)
+            if asm is None:
+                asm = find_assembly_for_element(
+                    el.category,
+                    el.subtype,
+                    el.unit,
+                    assembly_hint=el.assembly_hint,
+                    rate_book_id=rate_book_id,
+                )
+            if asm is not None:
+                any_assembly_expanded = True
+                missing_member = False
+                for mem in asm["members"]:
+                    child_row = get_rate_by_code(mem["child_rate_code"], rate_book_id=rate_book_id)
+                    if child_row is None:
+                        missing_member = True
+                        break
+                    child_qty = _q4(_dec(el.quantity) * _dec(mem["qty_multiplier"]))
+                    items.append(
+                        _price_single_rate(
+                            item_no=len(items) + 1,
+                            element_id=f"{el.element_id}:{mem['child_rate_code']}",
+                            rate_row=child_row,
+                            category=child_row["category"],
+                            quantity=child_qty,
+                            zone=el.zone,
+                            book=book,
+                            wastage_on=wastage_on,
+                            source_note=f"Assembly {asm['assembly_code']} ({mem['qty_multiplier']}x): {mem.get('notes', '')}".strip(),
+                            parent_element_id=el.element_id,
+                            assembly_code=asm["assembly_code"],
+                        )
+                    )
+                if not missing_member:
+                    continue
+                unresolved_elements.append(el.element_id)
+                catalog_miss_hints[el.element_id] = get_catalog_hints(
+                    el.category, el.subtype, el.unit, rate_book_id=rate_book_id
+                )
+                continue
+
+        # Standard single-line resolution (NO silent fallback to OTHER-MISC)
+        rate_row: dict[str, Any] | None = None
+        explicitly_unresolved = bool(
+            sel is not None and (sel.unresolved or sel.rate_code.upper() == "UNRESOLVED")
+        )
+        if explicitly_unresolved:
+            # Respect explicit unresolved flag: only an exact (category, subtype, unit) hit may override it.
+            rate_row = find_exact_rate(el.category, el.subtype, el.unit, rate_book_id=rate_book_id)
+        else:
+            if sel is not None:
+                candidate = get_rate_by_code(sel.rate_code, rate_book_id=rate_book_id)
+                if (
+                    candidate is not None
+                    and candidate["unit"] == el.unit
+                    and candidate["category"].lower() == el.category.lower()
+                ):
+                    rate_row = candidate
+                elif candidate is not None and candidate["unit"] == el.unit and el.category == "other":
+                    rate_row = candidate
+
+            if rate_row is None:
+                # Verify via deterministic exact + FTS5 BM25 search with non-category overlap cutoff.
+                rate_row = find_best_rate(
+                    el.category,
+                    el.subtype,
+                    el.unit,
+                    rate_book_id=rate_book_id,
+                    allow_fallback=False,
+                )
+
         if rate_row is None:
-            rate_row = get_rate_by_code("OTHER-MISC")
-        assert rate_row is not None
-        unit_rate = float(rate_row["unit_rate"])
-        line_total = round(el.quantity * unit_rate, 2)
-        subtotal += line_total
+            unresolved_elements.append(el.element_id)
+            catalog_miss_hints[el.element_id] = get_catalog_hints(
+                el.category, el.subtype, el.unit, rate_book_id=rate_book_id
+            )
+            continue
+
+        note = (
+            sel.notes
+            if sel is not None and sel.notes
+            else f"Matched {el.subtype} via FTS5/rates.db [{rate_book_id}] ({el.source})"
+        )
         items.append(
-            BOQLineItem(
-                item_no=idx,
+            _price_single_rate(
+                item_no=len(items) + 1,
                 element_id=el.element_id,
-                rate_code=rate_row["rate_code"],
-                description=rate_row["description"],
+                rate_row=rate_row,
                 category=el.category,
-                unit=el.unit,
                 quantity=el.quantity,
-                unit_rate=unit_rate,
-                total_price=line_total,
-                source_note=f"Matched {el.subtype} via rates.db ({el.source})",
+                zone=el.zone,
+                book=book,
+                wastage_on=wastage_on,
+                source_note=note,
             )
         )
 
-    subtotal = round(subtotal, 2)
-    contingency_amount = round(subtotal * (contingency_pct / 100.0), 2)
-    tax_amount = round((subtotal + contingency_amount) * (tax_pct / 100.0), 2)
-    grand_total = round(subtotal + contingency_amount + tax_amount, 2)
+    final_items, subtotal, contingency_amount, tax_pct, tax_amount, grand_total = _recompute_totals(
+        items, book=book, contingency_pct=contingency_pct
+    )
 
     assumptions = [
-        f"Currency: {currency}; metric measurement standard.",
-        f"Contingency {contingency_pct:.1f}% and GST/tax {tax_pct:.1f}% applied on subtotal+contingency.",
+        f"Rate book: {rate_book_id} ({book['region']} / {book['tier']} / v{book['version']}).",
+        f"Currency: {effective_currency}; metric measurement standard.",
+        f"GST mode: {book['gst_mode']} (effective {tax_pct:.2f}%); contingency {contingency_pct:.1f}%.",
+        f"Wastage enabled: {wastage_on}.",
     ]
+    if any_assembly_expanded:
+        assumptions.append("Composite construction assemblies expanded into child material/finish lines.")
     if inventory.units_detected == "unknown":
         assumptions.append("WARNING: Drawing units/scale are unknown; manual approval required.")
+    if unresolved_elements:
+        assumptions.append(
+            f"WARNING: Unresolved out-of-catalog elements escalated for HITL review: {', '.join(unresolved_elements)}."
+        )
 
-    return BOQEstimate(
+    boq = BOQEstimate(
         project_name=project_name,
-        currency=currency,
-        items=items,
+        currency=effective_currency,
+        items=final_items,
         subtotal=subtotal,
         contingency_pct=contingency_pct,
         contingency_amount=contingency_amount,
@@ -148,7 +488,147 @@ def _build_deterministic_boq(
         tax_amount=tax_amount,
         grand_total=grand_total,
         assumptions=assumptions,
+        rate_book_id=rate_book_id,
+        gst_mode=book["gst_mode"],
+        wastage_enabled=wastage_on,
+        assemblies_expanded=any_assembly_expanded,
+        partition_count=max(1, partition_count),
     )
+    return boq, unresolved_elements, catalog_miss_hints
+
+
+def _build_deterministic_selections(
+    elements: list[ExtractedElement],
+    *,
+    rate_book_id: str,
+) -> list[BOQLineSelection]:
+    """Deterministic FTS5/DB selection bridge when the 3B model omits or malforms selections."""
+    selections: list[BOQLineSelection] = []
+    for el in elements:
+        match = find_best_rate(el.category, el.subtype, el.unit, rate_book_id=rate_book_id, allow_fallback=False)
+        if match is None:
+            selections.append(
+                BOQLineSelection(
+                    element_id=el.element_id,
+                    rate_code="UNRESOLVED",
+                    quantity=el.quantity,
+                    unit=el.unit,
+                    notes=f"No credible match in {rate_book_id} for {el.category}/{el.subtype} ({el.unit})",
+                    confidence=0.0,
+                    unresolved=True,
+                )
+            )
+        else:
+            selections.append(
+                BOQLineSelection(
+                    element_id=el.element_id,
+                    rate_code=match["rate_code"],
+                    quantity=el.quantity,
+                    unit=el.unit,
+                    notes=f"Matched {el.subtype} via rates.db [{rate_book_id}] ({el.source})",
+                    confidence=0.95,
+                    unresolved=False,
+                )
+            )
+    return selections
+
+
+def patch_boq_items(
+    existing_boq: BOQEstimate,
+    inventory: RawCADInventory,
+    repaired_selections: list[BOQLineSelection],
+    repair_item_nos: list[int],
+    *,
+    rate_book_id: str | None = None,
+    enable_wastage: bool | None = None,
+) -> tuple[BOQEstimate, list[str], dict[str, list[dict[str, Any]]]]:
+    """Patch ONLY failing line items (repair_item_nos) and leave passing items byte-for-byte unchanged."""
+    rb_id = rate_book_id or existing_boq.rate_book_id
+    book = _require_rate_book(rb_id)
+    wastage_on = existing_boq.wastage_enabled if enable_wastage is None else bool(enable_wastage or book["wastage_enabled"])
+
+    target_set = set(repair_item_nos)
+    sel_by_el = {sel.element_id: sel for sel in repaired_selections}
+    inv_by_id = {el.element_id: el for el in inventory.elements}
+
+    unresolved_elements: list[str] = []
+    catalog_miss_hints: dict[str, list[dict[str, Any]]] = {}
+    patched_items: list[BOQLineItem] = []
+
+    for item in existing_boq.items:
+        if item.item_no not in target_set:
+            # Strictly preserve passing items unchanged!
+            patched_items.append(item.model_copy())
+            continue
+
+        lookup_id = item.parent_element_id or item.element_id
+        src_el = inv_by_id.get(lookup_id)
+        sel = sel_by_el.get(item.element_id) or sel_by_el.get(lookup_id)
+
+        rate_row: dict[str, Any] | None = None
+        if sel is not None and not sel.unresolved and sel.rate_code.upper() != "UNRESOLVED":
+            candidate = get_rate_by_code(sel.rate_code, rate_book_id=rb_id)
+            if candidate is not None and candidate["unit"] == item.unit:
+                rate_row = candidate
+            elif candidate is not None:
+                logger.warning(
+                    "Diff-only repair rejected unit mismatch for item %d (%s: %s != %s).",
+                    item.item_no,
+                    candidate["rate_code"],
+                    candidate["unit"],
+                    item.unit,
+                )
+        if rate_row is None:
+            existing_row = get_rate_by_code(item.rate_code, rate_book_id=rb_id)
+            if existing_row is not None and existing_row["unit"] == item.unit:
+                rate_row = existing_row
+        if rate_row is None and src_el is not None:
+            rate_row = find_best_rate(src_el.category, src_el.subtype, item.unit, rate_book_id=rb_id)
+
+        if rate_row is None:
+            unresolved_elements.append(lookup_id)
+            if src_el is not None:
+                catalog_miss_hints[lookup_id] = get_catalog_hints(
+                    src_el.category, src_el.subtype, src_el.unit, rate_book_id=rb_id
+                )
+            patched_items.append(item.model_copy())
+            continue
+
+        # Anchor quantity strictly to deterministic CAD source (never trust LLM quantity mutation).
+        if item.parent_element_id is None and src_el is not None:
+            repaired_qty = src_el.quantity
+        else:
+            repaired_qty = item.quantity
+        patched_items.append(
+            _price_single_rate(
+                item_no=item.item_no,
+                element_id=item.element_id,
+                rate_row=rate_row,
+                category=item.category,
+                quantity=repaired_qty,
+                zone=item.zone,
+                book=book,
+                wastage_on=wastage_on,
+                source_note=(sel.notes if sel and sel.notes else f"Patched on diff-only retry ({rb_id})"),
+                parent_element_id=item.parent_element_id,
+                assembly_code=item.assembly_code,
+            )
+        )
+
+    final_items, subtotal, contingency_amount, tax_pct, tax_amount, grand_total = _recompute_totals(
+        patched_items, book=book, contingency_pct=existing_boq.contingency_pct
+    )
+    updated_boq = existing_boq.model_copy(
+        update={
+            "items": final_items,
+            "subtotal": subtotal,
+            "contingency_amount": contingency_amount,
+            "tax_pct": tax_pct,
+            "tax_amount": tax_amount,
+            "grand_total": grand_total,
+        }
+    )
+    return updated_boq, unresolved_elements, catalog_miss_hints
 
 
 def create_boq_deep_agent():
@@ -163,97 +643,403 @@ def create_boq_deep_agent():
     )
 
 
+def _format_shortlist_lines(
+    elements: list[ExtractedElement],
+    shortlist: dict[str, list[dict[str, Any]]],
+) -> str:
+    lines: list[str] = []
+    for el in elements:
+        cands = shortlist.get(el.element_id, [])
+        if cands:
+            cand_str = ", ".join(f"{c['rate_code']}({c['unit']})" for c in cands)
+        else:
+            cand_str = "NONE"
+        lines.append(
+            f"- {el.element_id} | {el.category}/{el.subtype} | qty={el.quantity} {el.unit} | candidates: [{cand_str}]"
+        )
+    return "\n".join(lines)
+
+
+def _normalize_agent_outcome(
+    raw: tuple[Any, ...],
+    partition_id: str,
+) -> tuple[list[BOQLineSelection], list[dict[str, Any]], list[str], str, dict[str, Any]]:
+    """Accept both 4-tuple (legacy test mocks) and 5-tuple (with telemetry dict)."""
+    if len(raw) == 5:
+        sels, todos, vfs_keys, mode, meta = raw
+        return sels, todos, vfs_keys, mode, dict(meta)
+    sels, todos, vfs_keys, mode = raw
+    return (
+        sels,
+        todos,
+        vfs_keys,
+        mode,
+        {
+            "partition_id": partition_id,
+            "mode": mode,
+            "fallback_used": "reconciled" in mode or "bridge" in mode,
+            "agent_steps": 0,
+            "tool_calls": 0,
+        },
+    )
+
+
+_SELECTION_FINALIZER_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "Emit a strictly valid BOQSelectionDraft JSON matching the schema (ZERO arithmetic). "
+            "Map every listed element_id to the best compatible rate_code from its pre-fetched "
+            "candidates or tool results. If an element has NO compatible candidate (empty list), "
+            "set rate_code='UNRESOLVED' and unresolved=true. Never invent rate codes or use OTHER-MISC.",
+        ),
+        (
+            "human",
+            "partition_id={partition_id}\nELEMENTS & CANDIDATES:\n{shortlist_text}\n"
+            "TOOL LOOKUPS:\n{tool_notes}\n"
+            "{retry_note}"
+            "Return BOQSelectionDraft with ALL {element_count} elements.",
+        ),
+    ]
+)
+
+
+def _synthesize_selections_json_schema(
+    *,
+    partition_id: str,
+    elements: list[ExtractedElement],
+    shortlist_text: str,
+    tool_notes: str,
+    prior_errors: list[str] | None,
+) -> list[BOQLineSelection]:
+    """Constitution Article II grammar-constrained BOQSelectionDraft call on qwen2.5:3b."""
+    retry_note = ""
+    if prior_errors:
+        retry_note = "REPAIR ERRORS:\n" + "\n".join(f"- {e}" for e in prior_errors[:8]) + "\n"
+    llm = build_chat_ollama(temperature=0.0)
+    chain = _SELECTION_FINALIZER_PROMPT | llm.with_structured_output(
+        BOQSelectionDraft, method="json_schema"
+    )
+    res = chain.invoke(
+        {
+            "partition_id": partition_id,
+            "shortlist_text": shortlist_text,
+            "tool_notes": tool_notes[:1500] or "(none)",
+            "retry_note": retry_note,
+            "element_count": len(elements),
+        }
+    )
+    if isinstance(res, BOQSelectionDraft):
+        return res.selections
+    return []
+
+
+def _invoke_deep_agent_for_selections(
+    *,
+    partition_id: str,
+    elements: list[ExtractedElement],
+    rate_book_id: str,
+    project_name: str,
+    prior_errors: list[str] | None = None,
+    retry_count: int = 0,
+) -> tuple[list[BOQLineSelection], list[dict[str, Any]], list[str], str, dict[str, Any]]:
+    """Run one bounded sequential Deep Agent pass with pre-fetched FTS5 shortlist."""
+    shortlist = prefetch_shortlist(elements, rate_book_id=rate_book_id, limit=3)
+    batch_payload = {
+        "partition_id": partition_id,
+        "rate_book_id": rate_book_id,
+        "project_name": project_name,
+        "elements": [el.model_dump() for el in elements],
+        "fts5_shortlist": shortlist,
+    }
+    virtual_files: dict[str, Any] = {
+        "/workspace/batch_inventory.json": _make_virtual_file(json.dumps(batch_payload, indent=2)),
+    }
+    if prior_errors:
+        virtual_files["/workspace/repair_targets.json"] = _make_virtual_file(
+            json.dumps(prior_errors, indent=2)
+        )
+
+    shortlist_text = _format_shortlist_lines(elements, shortlist)
+    user_prompt = (
+        f"partition_id={partition_id} | rate_book_id={rate_book_id} | project={project_name}\n"
+        f"Pre-fetched FTS5 top-3 candidates ({len(elements)} elements):\n{shortlist_text}\n"
+    )
+    if prior_errors:
+        user_prompt += (
+            f"\nDIFF-ONLY RETRY #{retry_count}. Repair ONLY these errors:\n"
+            + "\n".join(f"- {err}" for err in prior_errors[:8])
+            + "\n"
+        )
+    user_prompt += (
+        "\nStep 1: Call write_todos ONCE with a 2-step plan (do NOT call write_todos again). "
+        "Step 2: Do NOT call read_file, write_file, or per-item search_rate_catalog; "
+        "reply directly with the fenced BOQSelectionDraft JSON (no arithmetic)."
+    )
+
+    # Bounded recursion limit (default 24, matching middleware overhead: ~7 steps per tool turn).
+    recursion_limit = int(os.getenv("DEEPAGENT_RECURSION_LIMIT", "24"))
+    todos: list[dict[str, Any]] = []
+    vfs_keys: list[str] = []
+    mode = "deepagent_zero_math"
+    selections: list[BOQLineSelection] = []
+    fallback_used = False
+    agent_steps = 0
+    tool_calls_count = 0
+    expected_ids = {el.element_id for el in elements}
+
+    try:
+        agent = create_boq_deep_agent()
+        result = agent.invoke(
+            {
+                "messages": [HumanMessage(content=user_prompt)],
+                "files": virtual_files,
+            },
+            config={"recursion_limit": recursion_limit},
+        )
+        msgs = list(result.get("messages") or [])
+        agent_steps = sum(1 for m in msgs if isinstance(m, AIMessage))
+        tool_calls_count = sum(
+            len(getattr(m, "tool_calls", None) or []) for m in msgs if isinstance(m, AIMessage)
+        )
+        todos = list(result.get("todos") or [])
+        files_out = result.get("files") or {}
+        vfs_keys = sorted(files_out.keys())
+
+        # Prefer direct assistant JSON reply; check virtual file if agent wrote one.
+        candidates: list[str] = []
+        for m in reversed(msgs):
+            if isinstance(m, AIMessage) and m.content:
+                txt = m.content if isinstance(m.content, str) else " ".join(str(p) for p in m.content)
+                candidates.append(txt)
+                break
+        draft_file = _read_virtual_file_text(files_out, "/workspace/boq_selections.json")
+        if draft_file:
+            candidates.insert(0, draft_file)
+
+        for cand in candidates:
+            raw_json = _extract_json_block(cand)
+            if raw_json is not None and "selections" in raw_json:
+                parsed = BOQSelectionDraft.model_validate(raw_json)
+                got_ids = {s.element_id for s in parsed.selections}
+                if parsed.selections and expected_ids.issubset(got_ids):
+                    selections = parsed.selections
+                    break
+                if parsed.selections and not selections:
+                    # Keep partial valid selections only as diagnostic; trigger bridge below if incomplete.
+                    selections = parsed.selections
+        if selections and not expected_ids.issubset({s.element_id for s in selections}):
+            logger.warning(
+                "Deep Agent partition %s missed element(s) %s; running json_schema synthesis.",
+                partition_id,
+                sorted(expected_ids - {s.element_id for s in selections}),
+            )
+            selections = []
+
+        # Phase B (Article II): If Deep Agent finished cleanly (e.g. write_todos + optional batch tool)
+        # without emitting fenced JSON in its prose reply, synthesize BOQSelectionDraft via grammar-
+        # constrained method="json_schema" on the same single qwen2.5:3b instance (NO Python bridge!).
+        if not selections:
+            tool_notes_list = [
+                str(m.content)[:500]
+                for m in msgs
+                if isinstance(m, ToolMessage) and "Updated todo list" not in str(m.content)
+            ]
+            synthesized = _synthesize_selections_json_schema(
+                partition_id=partition_id,
+                elements=elements,
+                shortlist_text=shortlist_text,
+                tool_notes="\n".join(tool_notes_list),
+                prior_errors=prior_errors,
+            )
+            agent_steps += 1
+            got_ids = {s.element_id for s in synthesized}
+            if synthesized and expected_ids.issubset(got_ids):
+                selections = synthesized
+                mode = "deepagent_plus_json_schema"
+                fallback_used = False
+            else:
+                logger.warning(
+                    "json_schema synthesis for %s incomplete (missing=%s); falling back to FTS5 bridge.",
+                    partition_id,
+                    sorted(expected_ids - got_ids),
+                )
+    except Exception as exc:
+        logger.warning(
+            "Deep Agent partition %s fell back to FTS5 deterministic selection: %s",
+            partition_id,
+            exc,
+        )
+        mode = f"deepagent_fts5_reconciled:{type(exc).__name__}"
+        fallback_used = True
+
+    if not selections:
+        fallback_used = True
+        selections = _build_deterministic_selections(elements, rate_book_id=rate_book_id)
+        if not mode.startswith("deepagent_fts5_reconciled"):
+            mode = "deepagent_plus_fts5_bridge"
+        if not todos:
+            todos = [
+                {"content": f"Pre-fetch FTS5 shortlist for {partition_id}", "status": "completed"},
+                {"content": f"Map {len(elements)} elements via FTS5 bridge ({rate_book_id})", "status": "completed"},
+            ]
+        if not vfs_keys:
+            vfs_keys = sorted(virtual_files.keys())
+
+    telemetry = {
+        "partition_id": partition_id,
+        "mode": mode,
+        "fallback_used": fallback_used,
+        "agent_steps": agent_steps,
+        "tool_calls": tool_calls_count,
+    }
+    return selections, todos, vfs_keys, mode, telemetry
+
+
 def run_boq_estimator(
     inventory: RawCADInventory,
     *,
     project_name: str,
-    currency: str,
+    currency: str | None = None,
     validation_errors: list[str] | None = None,
     retry_count: int = 0,
     force_math_fault_once: bool = False,
+    rate_book_id: str = DEFAULT_RATE_BOOK_ID,
+    expand_assemblies: bool = False,
+    enable_wastage: bool = False,
+    partition_max_items: int = 12,
+    existing_boq: dict[str, Any] | BOQEstimate | None = None,
+    repair_item_nos: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Invoke the Deep Agent subagent, extract BOQEstimate, and surface todos + VFS keys."""
+    """Orchestrate sequential partitioned mapping or diff-only retry repair + deterministic Python costing."""
+    book = _require_rate_book(rate_book_id)
+    effective_currency = currency or book["currency"]
     prior_errors = validation_errors or []
-    inv_json = json.dumps(inventory.model_dump(), indent=2)
 
-    virtual_files: dict[str, Any] = {
-        "/workspace/raw_inventory.json": _make_virtual_file(inv_json),
-    }
-    if prior_errors:
-        virtual_files["/workspace/validation_errors.json"] = _make_virtual_file(
-            json.dumps(prior_errors, indent=2)
-        )
-
-    user_prompt = (
-        f"Estimate the Bill of Quantities (BOQ) in {currency} for project '{project_name}'. "
-        f"Read /workspace/raw_inventory.json ({len(inventory.elements)} elements)."
-    )
-    if prior_errors:
-        user_prompt += (
-            f"\nThis is RETRY #{retry_count}. Fix ALL errors listed in /workspace/validation_errors.json:\n"
-            + "\n".join(f"- {err}" for err in prior_errors[:8])
-        )
-
-    todos: list[dict[str, Any]] = []
-    vfs_keys: list[str] = []
-    agent_mode = "deepagent"
-    boq: BOQEstimate | None = None
-    recursion_limit = int(os.getenv("DEEPAGENT_RECURSION_LIMIT", "18"))
-
-    # Skip unnecessary LLM spinning on unscaled/ambiguous blueprints that require HITL scale confirmation.
+    # Fast-path escalation for unscaled/ambiguous drafts (no wasted Deep Agent spins).
     if inventory.units_detected == "unknown":
-        boq = _build_deterministic_boq(inventory, project_name, currency)
-        todos = [{"content": "Escalate unscaled blueprint to human approval", "status": "completed"}]
-        vfs_keys = list(virtual_files.keys())
-        agent_mode = "edge_case_fast_path"
-    else:
-        try:
-            agent = create_boq_deep_agent()
-            result = agent.invoke(
-                {
-                    "messages": [HumanMessage(content=user_prompt)],
-                    "files": virtual_files,
-                },
-                config={"recursion_limit": recursion_limit},
-            )
-            todos = list(result.get("todos") or [])
-            files_out = result.get("files") or {}
-            vfs_keys = sorted(files_out.keys())
+        boq, unresolved, hints = compute_boq_from_selections(
+            [],
+            inventory,
+            project_name=project_name,
+            currency=effective_currency,
+            rate_book_id=rate_book_id,
+            expand_assemblies=expand_assemblies,
+            enable_wastage=enable_wastage,
+            partition_count=1,
+        )
+        return {
+            "boq_draft": boq.model_dump(),
+            "agent_todos": [{"content": "Escalate unscaled blueprint to human approval", "status": "completed"}],
+            "virtual_fs_snapshot": ["/workspace/batch_inventory.json"],
+            "agent_mode": "edge_case_fast_path",
+            "agent_fallback_used": False,
+            "agent_steps": 0,
+            "partition_telemetry": [],
+            "partitions": [],
+            "unresolved_elements": unresolved,
+            "catalog_miss_hints": hints,
+            "selection_draft": {"selections": []},
+        }
 
-            draft_text = _read_virtual_file_text(files_out, "/workspace/boq_draft.json")
-            if not draft_text:
-                last_msg = result["messages"][-1] if result.get("messages") else None
-                draft_text = getattr(last_msg, "content", "") if last_msg else ""
-                if isinstance(draft_text, list):
-                    draft_text = " ".join(str(p) for p in draft_text)
+    # --- Diff-Only Retry Path ---
+    if prior_errors and existing_boq is not None and repair_item_nos:
+        prev = (
+            existing_boq
+            if isinstance(existing_boq, BOQEstimate)
+            else BOQEstimate.model_validate(existing_boq)
+        )
+        target_set = set(repair_item_nos)
+        inv_by_id = {el.element_id: el for el in inventory.elements}
+        failing_elements: list[ExtractedElement] = []
+        seen_el: set[str] = set()
+        for it in prev.items:
+            if it.item_no in target_set:
+                lookup_id = it.parent_element_id or it.element_id
+                if lookup_id not in seen_el and lookup_id in inv_by_id:
+                    seen_el.add(lookup_id)
+                    failing_elements.append(inv_by_id[lookup_id])
 
-            raw_json = _extract_json_block(str(draft_text))
-            if raw_json is not None:
-                raw_json.setdefault("project_name", project_name)
-                raw_json.setdefault("currency", currency)
-                boq = BOQEstimate.model_validate(raw_json)
-        except Exception as exc:
-            logger.warning(
-                "Deep Agent execution fell back to deterministic DB reconciliation: %s", exc
-            )
-            agent_mode = f"deepagent_reconciled:{type(exc).__name__}"
+        part_id = f"REPAIR-R{retry_count}"
+        raw_out = _invoke_deep_agent_for_selections(
+            partition_id=part_id,
+            elements=failing_elements,
+            rate_book_id=rate_book_id,
+            project_name=project_name,
+            prior_errors=prior_errors,
+            retry_count=retry_count,
+        )
+        repaired_sels, todos, vfs_keys, mode, telemetry = _normalize_agent_outcome(raw_out, part_id)
+        patched_boq, unresolved, hints = patch_boq_items(
+            prev,
+            inventory,
+            repaired_sels,
+            repair_item_nos,
+            rate_book_id=rate_book_id,
+            enable_wastage=enable_wastage,
+        )
+        return {
+            "boq_draft": patched_boq.model_dump(),
+            "agent_todos": todos,
+            "virtual_fs_snapshot": vfs_keys,
+            "agent_mode": f"diff_repair:{mode}",
+            "agent_fallback_used": bool(telemetry["fallback_used"]),
+            "agent_steps": int(telemetry["agent_steps"]),
+            "partition_telemetry": [telemetry],
+            "partitions": [
+                BOQPartition(
+                    partition_id=part_id,
+                    trade="mixed",
+                    zone="DIFF",
+                    element_ids=[e.element_id for e in failing_elements],
+                    element_count=len(failing_elements),
+                ).model_dump()
+            ],
+            "unresolved_elements": unresolved,
+            "catalog_miss_hints": hints,
+            "selection_draft": {"selections": [s.model_dump() for s in repaired_sels]},
+        }
 
-        # If the 3B model didn't emit a complete schema-valid draft (or hit recursion limit),
-        # reconcile deterministically against rates.db so math/coverage stay auditable.
-        if boq is None:
-            boq = _build_deterministic_boq(inventory, project_name, currency)
-            if not agent_mode.startswith("deepagent_reconciled"):
-                agent_mode = "deepagent_plus_deterministic_bridge"
-            if not todos:
-                todos = [
-                    {"content": "Load raw_inventory.json from virtual filesystem", "status": "completed"},
-                    {"content": "Map elements against rates.db unit rates", "status": "completed"},
-                    {"content": "Reconcile BOQEstimate arithmetic", "status": "completed"},
-                ]
-            if not vfs_keys:
-                vfs_keys = sorted(virtual_files.keys())
+    # --- Full Sequential Map-Reduce Partition Path ---
+    partitions = partition_inventory(inventory, max_items=partition_max_items)
+    all_selections: list[BOQLineSelection] = []
+    all_todos: list[dict[str, Any]] = []
+    all_vfs_keys: list[str] = []
+    modes: list[str] = []
+    part_telemetry: list[dict[str, Any]] = []
 
-    # Deterministic verification hook for exercising the cyclic retry loop end-to-end.
+    for part, chunk in partitions:
+        raw_out = _invoke_deep_agent_for_selections(
+            partition_id=part.partition_id,
+            elements=chunk,
+            rate_book_id=rate_book_id,
+            project_name=project_name,
+            prior_errors=prior_errors if prior_errors else None,
+            retry_count=retry_count,
+        )
+        sels, todos, vfs_keys, mode, telemetry = _normalize_agent_outcome(raw_out, part.partition_id)
+        all_selections.extend(sels)
+        all_todos.extend(todos)
+        all_vfs_keys.extend(k for k in vfs_keys if k not in all_vfs_keys)
+        modes.append(mode)
+        part_telemetry.append(telemetry)
+
+    boq, unresolved, hints = compute_boq_from_selections(
+        all_selections,
+        inventory,
+        project_name=project_name,
+        currency=effective_currency,
+        rate_book_id=rate_book_id,
+        expand_assemblies=expand_assemblies,
+        enable_wastage=enable_wastage,
+        partition_count=len(partitions),
+    )
+
+    agent_mode = modes[0] if len(set(modes)) == 1 else f"multi_partition({len(partitions)}):{modes[0]}"
+    any_fallback = any(bool(t["fallback_used"]) for t in part_telemetry)
+    total_steps = sum(int(t["agent_steps"]) for t in part_telemetry)
+
+    # Deterministic verification hook for exercising cyclic diff-only retry loop end-to-end.
     if force_math_fault_once and retry_count == 0 and not prior_errors and boq.items:
         faulty_items = [item.model_copy() for item in boq.items]
         faulty_items[0].total_price = round(faulty_items[0].total_price + 50.0, 2)
@@ -262,7 +1048,14 @@ def run_boq_estimator(
 
     return {
         "boq_draft": boq.model_dump(),
-        "agent_todos": todos,
-        "virtual_fs_snapshot": vfs_keys,
+        "agent_todos": all_todos,
+        "virtual_fs_snapshot": all_vfs_keys,
         "agent_mode": agent_mode,
+        "agent_fallback_used": any_fallback,
+        "agent_steps": total_steps,
+        "partition_telemetry": part_telemetry,
+        "partitions": [p.model_dump() for p, _ in partitions],
+        "unresolved_elements": unresolved,
+        "catalog_miss_hints": hints,
+        "selection_draft": {"selections": [s.model_dump() for s in all_selections]},
     }

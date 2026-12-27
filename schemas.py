@@ -5,12 +5,13 @@ from __future__ import annotations
 from operator import add
 from typing import Annotated, Any, Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 ElementCategory = Literal[
     "wall", "door", "window", "room", "slab", "ceiling", "flooring", "fixture", "other"
 ]
 UnitType = Literal["m", "m2", "m3", "nos", "ls"]
+GSTMode = Literal["flat", "category_slab"]
 
 
 class IntakeRequest(BaseModel):
@@ -39,6 +40,11 @@ class ExtractedElement(BaseModel):
     dimensions_note: str = Field(default="", description="e.g., L=4.5m x H=3.0m")
     confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     source: Literal["dxf_vector", "pdf_vector", "yolo", "ocr", "inferred"] = "dxf_vector"
+    # Feature 001 additive fields
+    zone: str = Field(default="DEFAULT", description="Optional zone/wing identifier for partitioning")
+    assembly_hint: str | None = Field(
+        default=None, description="Optional composite assembly code hint, e.g., ASM-WALL-BRK-115"
+    )
 
 
 class RawCADInventory(BaseModel):
@@ -53,6 +59,85 @@ class RawCADInventory(BaseModel):
     elements: list[ExtractedElement] = Field(default_factory=list)
     ocr_notes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+# --- Feature 001: Mapping-Only LLM Selections, Partitions, Assemblies & Rate Books ---
+
+
+class BOQLineSelection(BaseModel):
+    """Mapping-only output emitted by qwen2.5:3b (ZERO arithmetic fields)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    element_id: str = Field(
+        ...,
+        validation_alias=AliasChoices("element_id", "cad_element_id"),
+        description="Matches ExtractedElement.element_id",
+    )
+    rate_code: str = Field(
+        ...,
+        validation_alias=AliasChoices("rate_code", "rate_id"),
+        description="Canonical rate_code from rates.db (or assembly_code when expanding assemblies)",
+    )
+    quantity: float = Field(..., gt=0)
+    unit: UnitType
+    notes: str = Field(default="")
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    unresolved: bool = Field(
+        default=False,
+        description="Set True when no credible catalog rate matches; triggers CATALOG_MISS_REVIEW HITL.",
+    )
+
+
+class BOQSelectionDraft(BaseModel):
+    """Batch of mapping selections returned for a single partition or diff-only repair pass."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    partition_id: str = Field(default="P-001")
+    selections: list[BOQLineSelection] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+
+
+class BOQPartition(BaseModel):
+    """Deterministic trade/zone slice of RawCADInventory sized for num_ctx=4096."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    partition_id: str
+    trade: ElementCategory | Literal["mixed"]
+    zone: str = Field(default="DEFAULT")
+    element_ids: list[str] = Field(default_factory=list)
+    element_count: int = Field(..., ge=0)
+
+
+class RateBookMeta(BaseModel):
+    """Versioned regional/tiered rate book header."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rate_book_id: str
+    region: str
+    tier: Literal["economy", "standard", "premium"]
+    version: str
+    currency: str = "INR"
+    gst_mode: GSTMode = "flat"
+    default_gst_pct: float = Field(default=18.0, ge=0.0, le=28.0)
+    wastage_enabled: bool = False
+    effective_date: str
+    is_default: bool = False
+
+
+class RateAssemblyMember(BaseModel):
+    """Child material/finish component inside a composite construction assembly."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    assembly_code: str
+    child_rate_code: str
+    qty_multiplier: float = Field(..., gt=0, description="e.g., 2.0 for two-face plaster on 1 m2 wall")
+    unit_override: UnitType | None = None
+    notes: str = ""
 
 
 class BOQLineItem(BaseModel):
@@ -70,6 +155,15 @@ class BOQLineItem(BaseModel):
     unit_rate: float = Field(..., ge=0)
     total_price: float = Field(..., ge=0)
     source_note: str = Field(default="")
+    # Feature 001 additive fields (defaults preserve full backward compatibility)
+    wastage_pct: float = Field(default=0.0, ge=0.0, le=50.0)
+    wastage_qty: float = Field(default=0.0, ge=0.0)
+    gst_pct: float = Field(default=18.0, ge=0.0, le=28.0)
+    gst_amount: float = Field(default=0.0, ge=0.0)
+    parent_element_id: str | None = None
+    assembly_code: str | None = None
+    rate_book_id: str = Field(default="IN-BASE-2026")
+    zone: str = Field(default="DEFAULT")
 
     @model_validator(mode="after")
     def round_numeric_fields(self) -> "BOQLineItem":
@@ -78,6 +172,8 @@ class BOQLineItem(BaseModel):
         self.quantity = round(self.quantity, 4)
         self.unit_rate = round(self.unit_rate, 2)
         self.total_price = round(self.total_price, 2)
+        self.wastage_qty = round(self.wastage_qty, 4)
+        self.gst_amount = round(self.gst_amount, 2)
         return self
 
 
@@ -96,6 +192,12 @@ class BOQEstimate(BaseModel):
     tax_amount: float = Field(..., ge=0)
     grand_total: float = Field(..., ge=0)
     assumptions: list[str] = Field(default_factory=list)
+    # Feature 001 additive metadata fields
+    rate_book_id: str = Field(default="IN-BASE-2026")
+    gst_mode: GSTMode = "flat"
+    wastage_enabled: bool = False
+    assemblies_expanded: bool = False
+    partition_count: int = Field(default=1, ge=1)
 
 
 class ValidationIssue(BaseModel):
@@ -167,6 +269,11 @@ class GenerateBOQRequest(BaseModel):
         default=False,
         description="If true, waits for the queued job to finish or pause at HITL interrupt.",
     )
+    # Feature 001 additive request controls
+    rate_book_id: str = Field(default="IN-BASE-2026")
+    expand_assemblies: bool = False
+    enable_wastage: bool = False
+    partition_max_items: int = Field(default=12, ge=1, le=25)
 
 
 class ResumeBOQRequest(BaseModel):
@@ -190,6 +297,17 @@ class BOQWorkflowState(TypedDict, total=False):
     force_math_fault_once: bool
     skip_llm_audit: bool
 
+    # Feature 001 controls & telemetry
+    rate_book_id: str
+    expand_assemblies: bool
+    enable_wastage: bool
+    partition_max_items: int
+    partitions: list[dict[str, Any]]
+    repair_target_item_nos: list[int]
+    unresolved_elements: list[str]
+    catalog_miss_hints: dict[str, list[dict[str, Any]]]
+    selection_draft: dict[str, Any]
+
     # Layer 1 output (LangChain LCEL intake)
     raw_inventory: dict[str, Any]
 
@@ -198,6 +316,9 @@ class BOQWorkflowState(TypedDict, total=False):
     agent_todos: list[dict[str, Any]]
     virtual_fs_snapshot: list[str]
     agent_mode: str
+    agent_fallback_used: bool
+    agent_steps: int
+    partition_telemetry: list[dict[str, Any]]
 
     # Layer 3 validation & self-correction
     validation_report: dict[str, Any]

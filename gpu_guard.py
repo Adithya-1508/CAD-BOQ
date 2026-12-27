@@ -110,7 +110,7 @@ def build_chat_ollama(
         temperature=temperature,
         num_ctx=num_ctx if num_ctx is not None else int(os.getenv("OLLAMA_NUM_CTX", "4096")),
         num_batch=(
-            num_batch if num_batch is not None else int(os.getenv("OLLAMA_NUM_BATCH", "256"))
+            num_batch if num_batch is not None else int(os.getenv("OLLAMA_NUM_BATCH", "128"))
         ),
         keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "5m"),
     )

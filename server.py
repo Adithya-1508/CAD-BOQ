@@ -3,6 +3,7 @@
 Endpoints:
   - /parse/playground         (LangServe UI for stateless LangChain intake pipeline)
   - /parse/invoke             (LangServe REST endpoint, serialized via shared GPU semaphore)
+  - GET  /rate-books          (List versioned regional/tiered INR rate books)
   - POST /generate-boq        (Enqueues full stateful LangGraph BOQ run onto asyncio.Queue)
   - POST /generate-boq/upload (Multipart blueprint upload + enqueue)
   - POST /resume-boq          (Resumes HITL thread paused before human_approval)
@@ -30,7 +31,7 @@ from langserve import add_routes
 from gpu_guard import get_vram_snapshot, gpu_guard
 from intake_chain import intake_chain
 from master_graph import get_master_graph, resume_boq_workflow, run_boq_workflow
-from rates_db import init_rates_db
+from rates_db import DEFAULT_RATE_BOOK_ID, get_rate_book, init_rates_db, list_rate_books
 from schemas import GenerateBOQRequest, IntakeRequest, RawCADInventory, ResumeBOQRequest
 
 load_dotenv()
@@ -74,7 +75,7 @@ async def lifespan(fastapi_app: FastAPI):
 
 app = FastAPI(
     title="CAD-to-BOQ Extraction & Audit Engine",
-    version="1.0.0",
+    version="1.1.0",
     description="Local-first GTX 1650 (4GB VRAM) CAD-to-BOQ engine built with LangChain, Deep Agents, LangGraph, LangSmith, and LangServe.",
     lifespan=lifespan,
 )
@@ -117,8 +118,14 @@ def _format_job_response(rec) -> dict[str, Any]:
         "final_status": state.get("final_status"),
         "retry_count": state.get("retry_count"),
         "agent_mode": state.get("agent_mode"),
+        "agent_fallback_used": state.get("agent_fallback_used"),
+        "agent_steps": state.get("agent_steps"),
+        "partition_telemetry": state.get("partition_telemetry", []),
         "agent_todos": state.get("agent_todos", []),
         "virtual_fs_snapshot": state.get("virtual_fs_snapshot", []),
+        "partitions": state.get("partitions", []),
+        "unresolved_elements": state.get("unresolved_elements", []),
+        "catalog_miss_hints": state.get("catalog_miss_hints", {}),
         "validation_report": state.get("validation_report"),
         "boq_draft": state.get("boq_draft"),
         "output_artifacts": state.get("output_artifacts", {}),
@@ -137,6 +144,7 @@ async def health() -> dict[str, Any]:
         "status": "ok",
         "ollama_model": os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
         "currency": os.getenv("DEFAULT_CURRENCY", "INR"),
+        "default_rate_book_id": DEFAULT_RATE_BOOK_ID,
         "checkpointer_type": os.getenv("CHECKPOINTER_TYPE", "memory"),
         "ocr_device": os.getenv("OCR_DEVICE", "cpu"),
         "queue_depth": gpu_guard.queue_depth,
@@ -145,11 +153,26 @@ async def health() -> dict[str, Any]:
     }
 
 
+@app.get("/rate-books")
+async def get_rate_books() -> dict[str, Any]:
+    books = list_rate_books()
+    return {
+        "default_rate_book_id": DEFAULT_RATE_BOOK_ID,
+        "rate_books": books,
+    }
+
+
 @app.post("/generate-boq")
 async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
     target = Path(req.file_path)
     if not target.exists():
         raise HTTPException(status_code=404, detail=f"Blueprint file not found: {req.file_path}")
+    if get_rate_book(req.rate_book_id) is None:
+        available = [b["rate_book_id"] for b in list_rate_books()]
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown rate_book_id '{req.rate_book_id}'. Available: {available}",
+        )
 
     thread_id = f"boq-{uuid.uuid4().hex[:10]}"
 
@@ -163,6 +186,10 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             run_vision=req.run_vision,
             force_math_fault_once=req.force_math_fault_once,
             skip_llm_audit=req.skip_llm_audit,
+            rate_book_id=req.rate_book_id,
+            expand_assemblies=req.expand_assemblies,
+            enable_wastage=req.enable_wastage,
+            partition_max_items=req.partition_max_items,
         )
 
     rec, fut = await gpu_guard.submit(thread_id=thread_id, coro_factory=_run)
@@ -181,6 +208,9 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
 async def generate_boq_upload(
     file: UploadFile = File(...),
     project_name: str = Form("Uploaded CAD Project"),
+    rate_book_id: str = Form(DEFAULT_RATE_BOOK_ID),
+    expand_assemblies: bool = Form(False),
+    enable_wastage: bool = Form(False),
     wait: bool = Form(False),
 ) -> dict[str, Any]:
     uploads_dir = Path(os.getenv("UPLOADS_DIR", "uploads"))
@@ -193,7 +223,14 @@ async def generate_boq_upload(
     with saved_path.open("wb") as out:
         shutil.copyfileobj(file.file, out)
 
-    req = GenerateBOQRequest(file_path=str(saved_path), project_name=project_name, wait=wait)
+    req = GenerateBOQRequest(
+        file_path=str(saved_path),
+        project_name=project_name,
+        rate_book_id=rate_book_id,
+        expand_assemblies=expand_assemblies,
+        enable_wastage=enable_wastage,
+        wait=wait,
+    )
     return await generate_boq(req)
 
 
@@ -242,6 +279,11 @@ async def get_thread_status(thread_id: str) -> dict[str, Any]:
         "next": list(snap.next),
         "final_status": snap.values.get("final_status"),
         "retry_count": snap.values.get("retry_count"),
+        "agent_fallback_used": snap.values.get("agent_fallback_used"),
+        "agent_steps": snap.values.get("agent_steps"),
+        "partition_telemetry": snap.values.get("partition_telemetry", []),
+        "unresolved_elements": snap.values.get("unresolved_elements", []),
+        "catalog_miss_hints": snap.values.get("catalog_miss_hints", {}),
         "validation_report": snap.values.get("validation_report"),
         "boq_draft": snap.values.get("boq_draft"),
         "output_artifacts": snap.values.get("output_artifacts", {}),
