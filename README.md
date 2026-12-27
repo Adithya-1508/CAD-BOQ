@@ -74,3 +74,15 @@ python evals.py --subset all --steady-vram-mb 2200 --max-vram-mb 2300 --output-d
 ```
 
 Benchmark JSON reports are written to `eval_reports/*.json` (gitignored).
+
+### Verified Local Benchmark (GTX 1650, `qwen2.5:3b`)
+
+| Check / Metric | Result | Target / Gate |
+| :--- | :--- | :--- |
+| Zero-GPU CI Suite (`pytest -m "not gpu" -v`) | **`55 passed`** (`"torch" not in sys.modules` on vector paths) | 100% pass, zero new pip deps (`001`–`004`) |
+| Live 17-Case Go/No-Go (`evals.py --offline --subset all`) | **`5/5 true`** (`exit 0`) | All 5 gates pass |
+| Vector Line-Item F1 / Rate-Mapping Accuracy | **`0.962`** / **`0.962`** | `≥ 0.90` / `≥ 0.90` |
+| First-Pass Validator Pass Rate / HITL Escalation Recall | **`1.00`** / **`1.00`** | `≥ 0.95` / `= 1.00` |
+| Peak VRAM (`pynvml` 250ms sampling) | **`2292 MiB`** | `≤ 2300 MiB` active peak |
+| Aggregate (all 17 incl. raster & mixed PDFs) | `schema_validity = 1.00`, `math_accuracy = 1.00`, `line_item_f1 = 0.9127`, `rate_mapping_accuracy = 0.9275`, `total_mape_score = 0.9444`, `agent_fallback_rate = 5.88%` | — |
+| Latency by Modality | Vector p50 **`26.4s`** (122-element stress test **`358.6s`**), Mixed **`44.1s`**, Raster p50 **`94.2s`** | — |

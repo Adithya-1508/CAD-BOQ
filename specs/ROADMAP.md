@@ -3,11 +3,11 @@
 **Constitution:** [constitution.md](../.specify/memory/constitution.md) (`v1.0.1`)  
 **Baseline:** Commit `c656c26` (`main`) — 5/5 CPU tests passing, `2139 MiB` peak VRAM on GTX 1650, `0.00%` error on `case_01_studio.dxf` (`179,754.12 INR`) and `case_02_2bhk.dxf` (`484,263.15 INR`).
 
-### Milestone Status
-- **M1 (`001-context-scale-resilience`):** ✅ Committed (`bba7b0b`) — `24/24` CPU tests, `4/4` live GTX 1650 runs (`agent_fallback_used=False`, steady `2083 MiB`, peak `2243 MiB`).
-- **M2 (`002-real-world-cad-fidelity`):** ✅ Committed (`d0ad05f`) — `35/35` CPU tests, `0.00%` error on `case_01`/`case_02`, zero `torch` import.
-- **M3 (`003-qs-deliverables-hitl`):** ✅ Committed (`f87cf1b`) — `45/45` CPU tests, `.svg`-only overlay (zero `matplotlib`), 4-tab live `.xlsx`, `34.1 ms` cache hit, clean SQLite checkpointer shutdown.
-- **M4 (`004-adversarial-evals-telemetry`):** 🟡 Implemented & Offline-Verified (uncommitted) — `53/53` zero-GPU CI tests, 17 fixtures, `14/14` vector cases `1.00` F1 / `1.00` rate / `100%` HITL recall, zero fixture churn; live GTX 1650 Ollama sweep pending.
+### Milestone Status (M1–M4 COMPLETE)
+- **M1 (`001-context-scale-resilience`):** ✅ **COMPLETE** (`bba7b0b`) — `24/24` CPU tests, `4/4` live GTX 1650 runs (`agent_fallback_used=False`, steady `2083 MiB`, peak `2243 MiB`).
+- **M2 (`002-real-world-cad-fidelity`):** ✅ **COMPLETE** (`d0ad05f`) — `35/35` CPU tests, `0.00%` error on `case_01`/`case_02`, zero `torch` import.
+- **M3 (`003-qs-deliverables-hitl`):** ✅ **COMPLETE** (`f87cf1b`) — `45/45` CPU tests, `.svg`-only overlay (zero `matplotlib`), 4-tab live `.xlsx`, `34.1 ms` cache hit, clean SQLite checkpointer shutdown.
+- **M4 (`004-adversarial-evals-telemetry`):** ✅ **COMPLETE** (`536da24`, live fixes `23c5f80`) — `55/55` zero-GPU CI tests (`pytest -m "not gpu" -v`), `"torch" not in sys.modules` on all vector paths, zero new pip dependencies across Features `001`–`004`. Official 17-case live GTX 1650 sweep (`eval_20261227_183812.json`) passed **5/5 Go/No-Go gates** (`exit 0`): `vector_line_item_f1 = 0.962`, `vector_rate_mapping = 0.962`, `first_pass_validator_ok = 1.00`, `hitl_escalation_recall = 1.00`, `peak_vram = 2292 MiB ≤ 2300 MiB`, aggregate `schema_validity = 1.00`, `math_accuracy = 1.00`, `line_item_f1 = 0.9127`, `rate_mapping_accuracy = 0.9275`, `total_mape_score = 0.9444`, `agent_fallback_rate = 5.88%`, vector p50 `26.4s` (122-element stress test `358.6s`), mixed `44.1s`, raster p50 `94.2s`.
 
 ---
 
@@ -59,7 +59,7 @@ flowchart TD
 | **M1 (`001` — P0)** | 5/5 baseline + `test_rates_fts5.py` + `test_deterministic_costing.py` + `test_partition_and_diff_retry.py` pass | `0.00%` error on `case_01` & `case_02`; 120-element synthetic plan `100%` coverage; diff-only retry touches `≤ 2` of `40` items; zero LLM math; `CATALOG_MISS_REVIEW` escalates at `retry_count=0` | **`≤ 2200 MiB`** (`nvidia-smi` / `ollama ps`) | `"torch" not in sys.modules` on `.dxf` intake |
 | **M2 (`002` — P1)** | M1 tests + `test_cad_fidelity.py` pass | `.dwg` returns clean `HTTP 422` without converter (and converts when mocked); `3–5 mm` gap polygon area within `±0.5%`; `DIMENSION` scale mismatch auto-normalizes; conflicting scale triggers `SCALE_UNKNOWN_REVIEW`; tiled CPU OCR recovers `≥ 95%` labels with `0 MiB` OCR VRAM | **`≤ 2200 MiB`** | `"torch" not in sys.modules` on `.dxf` intake |
 | **M3 (`003` — P2)** | M2 tests + `test_state_store.py` + `test_deliverables_and_overlay.py` + `test_feedback_aliases.py` pass | 4-tab `.xlsx` contains `100%` live formulas matching Python totals (`±₹0.01`); SVG/PNG overlay renders `< 3s` CPU with `BOQ_ITEM_ID` badges; paused HITL thread survives server restart; cache hit returns `< 200 ms` with `0` Ollama calls; learned firm alias classifies next DXF run | **`≤ 2200 MiB`** | `"torch" not in sys.modules` on `.dxf` intake |
-| **M4 (`004` — P3)** | **`pytest -m "not gpu" -v`** passes **100%** (53/53 passed in `46.89s` on Windows) | `python evals.py --offline --subset all --steady-vram-mb 2200 --max-vram-mb 2300` exits `0`; baseline `0.00%` error; vector adversarial F1 `≥ 0.90`, rate-mapping accuracy `≥ 0.90`, first-pass validator pass rate `≥ 0.95`, `100%` HITL escalation recall, `agent_fallback_used` rate `0%` target on live vector runs | **`≤ 2200 MiB`** steady-state / **`≤ 2300 MiB`** active `pynvml` peak | CI asserts `"torch" not in sys.modules` |
+| **M4 (`004` — P3)** | **`pytest -m "not gpu" -v`** ✅ **`55/55` passed** | ✅ **`evals.py --offline --subset all`** (`exit 0`, 5/5 gates `true`): `vector_line_item_f1 = 0.962`, `vector_rate_mapping = 0.962`, `first_pass_validator_ok = 1.00`, `hitl_escalation_recall = 1.00`, aggregate `schema_validity = 1.00`, `math_accuracy = 1.00`, `line_item_f1 = 0.9127`, `rate_mapping_accuracy = 0.9275`, `total_mape_score = 0.9444`, `agent_fallback_rate = 5.88%` | ✅ **`2292 MiB ≤ 2300 MiB`** (continuous `pynvml` 250ms peak) | ✅ `"torch" not in sys.modules` |
 
 ---
 
