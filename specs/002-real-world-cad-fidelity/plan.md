@@ -56,8 +56,9 @@ Harden `intake_chain.py` with CPU-only real-world CAD preprocessing: a pluggable
 - **CPU `shapely` Geometry Cleanup (`_cleanup_and_polygonize_walls`):**
   - Snaps wall endpoints within `snap_tolerance_mm * 0.001` meters (using `shapely.ops.snap` / union-find grid bucketing on endpoints).
   - Applies `shapely.ops.polygonize()` on wall segments when explicit closed `A-ROOM` polylines are absent or incomplete; repairs invalid rings via `shapely.make_valid()`.
-  - Tracks per-wall `gross_area_m2`, associates nearby door/window inserts (distance ≤ `0.5 m` from segment), sums opening areas into `opening_deduction_m2`, and stores `net_area_m2 = max(0.0, gross_area_m2 - opening_deduction_m2)` (warning if clamped).
-  - Keeps `ExtractedElement.quantity = gross_area_m2` by default for masonry compatibility unless `deduct_openings_from_walls=True`; exposes `net_area_m2` for plastering/painting items.
+  - Tracks per-wall `gross_area_m2`, associates nearby door/window inserts (distance ≤ `0.5 m` from segment), applies **IS 1200 `< 0.5 m²` rule** (ignoring openings `< 0.5 m²` and deducting openings `≥ 0.5 m²` into `opening_deduction_m2`), and stores `net_area_m2 = max(0.0, gross_area_m2 - opening_deduction_m2)` (warning if clamped).
+  - Keeps `ExtractedElement.quantity = gross_area_m2` by default for masonry compatibility (`case_01`/`case_02` at `0.00%` error) unless `deduct_openings_from_walls=True`; exposes `net_area_m2` for plastering/painting items.
+  - Processes PDF pages sequentially up to `MAX_PDF_PAGES` (default **`10`**, env-configurable).
 - **Scale & Unit Cross-Verification (`_verify_dxf_scale`):**
   - Inspects `DIMENSION` entities (reading explicit override `text` or `get_measurement()`), extracts numeric values + embedded unit tokens (`mm`, `cm`, `m`, `'`, `"`), compares to geometric span between `defpoint2` and `defpoint3`.
   - If ≥ 2 valid `DIMENSION` entities agree within `±5%` on a ratio differing from `$INSUNITS`, auto-normalizes `scale_factor_to_m` and appends warning `SCALE_AUTO_NORMALIZED`.

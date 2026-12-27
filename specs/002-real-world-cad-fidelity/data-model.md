@@ -59,5 +59,5 @@ class ScheduleEntry(BaseModel):
 | `DWG_CONVERTER_TYPE` | `auto` | `auto \| oda \| librecad` |
 | `DWG_CONVERT_TIMEOUT_SEC` | `30` | Hard subprocess timeout |
 | `SNAP_TOLERANCE_MM` | `3.0` | Default `shapely` endpoint snapping tolerance |
-| `MAX_PDF_PAGES` | `3` | Configurable sequential PDF page limit |
+| `MAX_PDF_PAGES` | `10` | Configurable sequential PDF page limit |
 | `OCR_TILE_DPI` | `250` | High-DPI render setting for tiled CPU OCR on raster PDFs |

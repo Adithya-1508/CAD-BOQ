@@ -317,3 +317,36 @@ def test_duplicate_element_ids_deduped_in_costing_and_partition() -> None:
     assert len(boq.items) == 1
     assert boq.subtotal == 30.0 * 1450.0
 
+
+def test_assembly_uses_net_area_for_plaster_and_paint() -> None:
+    init_rates_db()
+    inv = _base_inventory(
+        [
+            ExtractedElement(
+                element_id="W-NET",
+                category="wall",
+                subtype="115mm_brick_wall",
+                layer="A-WALL-BRK",
+                quantity=20.0,
+                unit="m2",
+                assembly_hint="ASM-WALL-BRK-115",
+                gross_area_m2=20.0,
+                opening_deduction_m2=3.33,
+                net_area_m2=16.67,
+            )
+        ]
+    )
+    boq, unresolved, _ = compute_boq_from_selections(
+        [],
+        inv,
+        project_name="IS1200 Net Assembly",
+        rate_book_id="IN-BASE-2026",
+        expand_assemblies=True,
+    )
+    assert unresolved == []
+    by_code = {it.rate_code: it for it in boq.items}
+    # Masonry uses gross area (20.0 m2); plaster & paint use net_area_m2 (16.67 * 2 = 33.34 m2)
+    assert by_code["WALL-BRK-115"].quantity == 20.0
+    assert by_code["PLS-INT-12MM"].quantity == 33.34
+    assert by_code["PNT-INT-EMUL"].quantity == 33.34
+

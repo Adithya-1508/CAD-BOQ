@@ -378,7 +378,16 @@ def compute_boq_from_selections(
                     if child_row is None:
                         missing_member = True
                         break
-                    child_qty = _q4(_dec(el.quantity) * _dec(mem["qty_multiplier"]))
+                    child_code_u = mem["child_rate_code"].upper()
+                    # IS 1200 cross-feature rule: masonry core (WALL-*) uses gross area;
+                    # plaster/paint finish children (PLS-*, PNT-*) use net_area_m2 when present.
+                    if child_code_u.startswith(("PLS-", "PNT-")) and el.net_area_m2 is not None:
+                        base_qty = el.net_area_m2
+                        area_basis = "net_area_m2"
+                    else:
+                        base_qty = el.quantity
+                        area_basis = "gross_area_m2"
+                    child_qty = _q4(_dec(base_qty) * _dec(mem["qty_multiplier"]))
                     items.append(
                         _price_single_rate(
                             item_no=len(items) + 1,
@@ -389,7 +398,10 @@ def compute_boq_from_selections(
                             zone=el.zone,
                             book=book,
                             wastage_on=wastage_on,
-                            source_note=f"Assembly {asm['assembly_code']} ({mem['qty_multiplier']}x): {mem.get('notes', '')}".strip(),
+                            source_note=(
+                                f"Assembly {asm['assembly_code']} ({mem['qty_multiplier']}x {area_basis}): "
+                                f"{mem.get('notes', '')}"
+                            ).strip(),
                             parent_element_id=el.element_id,
                             assembly_code=asm["assembly_code"],
                         )

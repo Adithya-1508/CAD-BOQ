@@ -25,11 +25,12 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 from langchain_core.runnables import RunnableLambda
 from langserve import add_routes
 
 from gpu_guard import get_vram_snapshot, gpu_guard
-from intake_chain import intake_chain
+from intake_chain import DWGConversionError, convert_dwg_to_dxf_cpu, intake_chain
 from master_graph import get_master_graph, resume_boq_workflow, run_boq_workflow
 from rates_db import DEFAULT_RATE_BOOK_ID, get_rate_book, init_rates_db, list_rate_books
 from schemas import GenerateBOQRequest, IntakeRequest, RawCADInventory, ResumeBOQRequest
@@ -212,19 +213,37 @@ async def generate_boq_upload(
     expand_assemblies: bool = Form(False),
     enable_wastage: bool = Form(False),
     wait: bool = Form(False),
-) -> dict[str, Any]:
+) -> Any:
     uploads_dir = Path(os.getenv("UPLOADS_DIR", "uploads"))
     uploads_dir.mkdir(parents=True, exist_ok=True)
     suffix = Path(file.filename or "blueprint.dxf").suffix.lower()
-    if suffix not in {".dxf", ".pdf"}:
-        raise HTTPException(status_code=400, detail="Only .dxf and .pdf blueprints are supported.")
+    if suffix not in {".dxf", ".dwg", ".pdf"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Only .dxf, .dwg, and .pdf blueprints are supported.",
+        )
 
     saved_path = uploads_dir / f"{uuid.uuid4().hex[:8]}_{Path(file.filename or 'plan').name}"
     with saved_path.open("wb") as out:
         shutil.copyfileobj(file.file, out)
 
+    target_path = saved_path
+    if suffix == ".dwg":
+        try:
+            out_dir = uploads_dir / f"conv_{uuid.uuid4().hex[:8]}"
+            target_path = convert_dwg_to_dxf_cpu(saved_path, out_dir)
+        except DWGConversionError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error_code": exc.code,
+                    "detail": exc.message,
+                    "install_hint": exc.install_hint,
+                },
+            )
+
     req = GenerateBOQRequest(
-        file_path=str(saved_path),
+        file_path=str(target_path),
         project_name=project_name,
         rate_book_id=rate_book_id,
         expand_assemblies=expand_assemblies,

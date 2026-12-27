@@ -2,7 +2,7 @@
 
 **Feature ID:** `002-real-world-cad-fidelity`  
 **Priority:** `P1`  
-**Status:** Draft (Planning Only)  
+**Status:** Approved — Implementing  
 **Target Modules:** `intake_chain.py`, `schemas.py`, `server.py`
 
 ---
@@ -84,12 +84,13 @@ As an estimator working from scanned PDF drawings, I want dense pages sliced int
 
 ---
 
-## Clarifications Needed
+## Status & Resolved Clarifications
 
-- `[NEEDS CLARIFICATION: Opening-deduction standard — for plastering/painting vs. brick masonry, should deductions follow IS 1200 rules (e.g., ignore openings < 0.5 m2 for masonry, deduct full face area for plaster/paint over 0.5 m2, apply jambs/soffits), or deduct 100% of every opening area strictly on plaster/paint while leaving gross masonry untouched for baseline compatibility?]`
-- `[NEEDS CLARIFICATION: Default DXF snap tolerance — confirm 3 mm (0.003 m) default within the 2–5 mm band, and whether snap tolerance should be configurable via .env (SNAP_TOLERANCE_MM=3.0).]`
-- `[NEEDS CLARIFICATION: Preferred .dwg converter priority when both ODA File Converter and LibreCAD CLI are installed on Windows (proposed: ODA File Converter first for best R2018+ fidelity, LibreCAD fallback).]`
-- `[NEEDS CLARIFICATION: PDF page cap — current intake_chain.py caps PDF processing at 3 pages for memory safety. Should Feature 002 raise this cap (e.g., 10 pages, still strictly sequential on CPU) or keep it configurable via MAX_PDF_PAGES?]`
+All 4 planning clarifications are **resolved and locked** (`2026-12-27`):
+1. **Opening Deductions (IS 1200):** Apply the **IS 1200 `< 0.5 m²` rule** — ignore openings `< 0.5 m²` and deduct openings `≥ 0.5 m²` when computing net plaster/paint surface areas (`net_area_m2`), while preserving gross masonry measurements (`quantity = gross_area_m2`) so `case_01` (`179,754.12 INR`) and `case_02` (`484,263.15 INR`) keep `0.00%` error.
+2. **Geometry Snap Tolerance:** Default `SNAP_TOLERANCE_MM = 3.0` (`0.003 m`), configurable via env var and `IntakeRequest.snap_tolerance_mm`.
+3. **`.dwg` Converter Priority:** **ODA File Converter** first, **LibreCAD CLI** second; return explicit actionable `HTTP 422` (`DWG_CONVERTER_MISSING`) when neither binary is installed.
+4. **`MAX_PDF_PAGES`:** Default to **`10`** (env-configurable).
 
 ---
 

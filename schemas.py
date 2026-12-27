@@ -19,11 +19,44 @@ class IntakeRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    file_path: str = Field(..., description="Path to a .dxf or .pdf blueprint file.")
+    file_path: str = Field(..., description="Path to a .dxf, .dwg, or .pdf blueprint file.")
     run_vision: bool = Field(
         default=True,
         description="Run sequential YOLOv11n + PaddleOCR(CPU) extraction when images are rendered.",
     )
+    # Feature 002 additive optional parameters
+    snap_tolerance_mm: float = Field(default=3.0, ge=0.0, le=20.0)
+    deduct_openings_from_walls: bool = Field(
+        default=False,
+        description="If False (default), preserves gross masonry qty and exposes net_area_m2 separately (IS 1200).",
+    )
+    ocr_tile_dpi: int = Field(default=250, ge=150, le=400)
+
+
+class ScaleCandidate(BaseModel):
+    """Proposed scale factor derived from DIMENSION entities, scale bars, or door-swing anchors."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["insunits", "dxf_dimension", "pdf_scale_bar", "door_swing_900mm", "ocr_text"]
+    ratio_to_m: float = Field(..., gt=0, description="Multiplier converting raw drawing units/px to meters")
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    evidence: str = Field(..., description="e.g., 'DIM=6000mm across 6000.0 units'")
+
+
+class ScheduleEntry(BaseModel):
+    """Parsed door/window/finish specification from DXF INSERT ATTRIBs or TABLE entities."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tag: str
+    category: ElementCategory
+    subtype: str = ""
+    width_m: float | None = Field(default=None, gt=0)
+    height_m: float | None = Field(default=None, gt=0)
+    area_m2: float | None = Field(default=None, gt=0)
+    source: Literal["dxf_attrib", "dxf_table"] = "dxf_attrib"
+    raw_attrs: dict[str, str] = Field(default_factory=dict)
 
 
 class ExtractedElement(BaseModel):
@@ -45,6 +78,13 @@ class ExtractedElement(BaseModel):
     assembly_hint: str | None = Field(
         default=None, description="Optional composite assembly code hint, e.g., ASM-WALL-BRK-115"
     )
+    # Feature 002 additive geometry / IS 1200 deduction / schedule fields
+    gross_area_m2: float | None = None
+    opening_deduction_m2: float = 0.0
+    net_area_m2: float | None = None
+    width_m: float | None = None
+    height_m: float | None = None
+    schedule_tag: str | None = None
 
 
 class RawCADInventory(BaseModel):
@@ -59,6 +99,12 @@ class RawCADInventory(BaseModel):
     elements: list[ExtractedElement] = Field(default_factory=list)
     ocr_notes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    # Feature 002 additive fields
+    scale_verified: bool = False
+    scale_source: str = "header"
+    candidate_scale_ratios: list[ScaleCandidate] = Field(default_factory=list)
+    schedule_entries: list[ScheduleEntry] = Field(default_factory=list)
+    deduction_policy: str = "is1200_separate_net_for_finishes"
 
 
 # --- Feature 001: Mapping-Only LLM Selections, Partitions, Assemblies & Rate Books ---
