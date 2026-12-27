@@ -16,8 +16,10 @@ from validator import format_validation_errors, validate_boq
 
 @pytest.fixture(scope="session", autouse=True)
 def setup_db_and_samples() -> None:
-    init_rates_db()
-    generate_all_samples()
+    if not Path("rates.db").exists():
+        init_rates_db()
+    if not Path("samples/ground_truth.json").exists():
+        generate_all_samples()
 
 
 def _sample_inventory(units_detected: str = "m") -> RawCADInventory:

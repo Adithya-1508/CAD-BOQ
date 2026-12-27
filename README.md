@@ -57,9 +57,20 @@ uvicorn server:app --host 127.0.0.1 --port 8000 --workers 1
 - `GET  /jobs/{job_id}` / `GET /status/{thread_id}` — Job & checkpoint state inspection
 - `GET  /health` — Live `nvidia-smi` VRAM telemetry, queue depth, active model & tracing status
 
-## Benchmark & Evals
+## Benchmark, Evals & CI Gate
 
 ```powershell
-python evals.py --offline   # Local 5-case benchmark (max_concurrency=1)
-python evals.py             # Uploads dataset & experiment to LangSmith when LANGCHAIN_API_KEY is set
+# Zero-GPU CI gate (runs on standard CPU runners, no torch import, no Ollama required)
+pytest -m "not gpu" -v
+
+# Deterministic CPU-only 17-case benchmark (zero Ollama / zero GPU)
+python evals.py --offline --deterministic --subset all
+
+# Pre-release local GTX 1650 sweep (amended Article III: steady <= 2200 MiB, peak <= 2300 MiB)
+python evals.py --offline --subset all --steady-vram-mb 2200 --max-vram-mb 2300
+
+# Full 17-case run uploading dataset & experiment to LangSmith when LANGCHAIN_API_KEY is set
+python evals.py --subset all --steady-vram-mb 2200 --max-vram-mb 2300 --output-dir eval_reports
 ```
+
+Benchmark JSON reports are written to `eval_reports/*.json` (gitignored).

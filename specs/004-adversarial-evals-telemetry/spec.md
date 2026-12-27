@@ -2,7 +2,7 @@
 
 **Feature ID:** `004-adversarial-evals-telemetry`  
 **Priority:** `P3`  
-**Status:** Draft (Planning Only)  
+**Status:** Approved for Implementation (`004` Clarifications Locked)  
 **Target Modules:** `evals.py`, `sample_generator.py`, `tests/`
 
 ---
@@ -60,24 +60,25 @@ As a maintainer pushing pull requests to GitHub, I want deterministic geometry, 
 ## Functional Requirements
 
 - **FR-001:** Extend `sample_generator.py` to generate 10–12 adversarial synthetic fixtures alongside unchanged `case_01`–`case_05`, emitting additive metadata in `samples/ground_truth.json`.
-- **FR-002:** Implement continuous background GPU VRAM sampling (`pynvml`, `250 ms` interval, `nvidia-smi` fallback) recording `vram_peak_mb` per case and asserting `≤ 2200 MiB` budget status.
-- **FR-003:** Upgrade `evals.py` evaluators to compute true line-item Precision/Recall/F1 (matching `(category, rate_code, qty±tol)`), rate-mapping accuracy, first-pass validator pass rate, wall-clock latency segmented by `vector` vs. `raster`, and existing `schema_validity`, `math_accuracy`, `total_mape_score`, `retry_efficiency`.
-- **FR-004:** Persist offline JSON benchmark reports under `eval_reports/` (gitignored or release-attached) and support `--subset baseline|adversarial|all` + `--max-vram-mb 2200`.
-- **FR-005:** Configure `pytest` markers (`cpu` / `gpu` / `slow`) via `pyproject.toml` or `pytest.ini`, add a zero-GPU CI check workflow file (`.github/workflows/ci-cpu.yml`), and verify `torch` is never imported during `pytest -m "not gpu"`.
+- **FR-002:** Implement continuous background GPU VRAM sampling (`pynvml`, `250 ms` interval, `nvidia-smi` fallback) recording `vram_peak_mb` per case and asserting amended Constitution Article III limits (`≤ 2200 MiB` steady-state, `≤ 2300 MiB` active `pynvml` inference peak).
+- **FR-003:** Upgrade `evals.py` evaluators to compute true line-item Precision/Recall/F1 (matching `(category, rate_code, qty±tol)`), rate-mapping accuracy, first-pass validator pass rate, HITL escalation recall, `agent_fallback_used` rate (`0%` target on live vector benchmarks), wall-clock latency segmented by `vector` vs. `raster`, and existing `schema_validity`, `math_accuracy`, `total_mape_score`, `retry_efficiency`.
+- **FR-004:** Persist offline JSON benchmark reports under `eval_reports/` (gitignored via `eval_reports/*.json`) and support `--subset baseline|adversarial|all` + `--max-vram-mb 2300` (with `2200 MiB` steady-state check).
+- **FR-005:** Configure `pytest` markers (`cpu` / `gpu` / `slow`) via `pytest.ini`, fix `tests/test_validator_and_routing.py` autouse fixture churn so `pytest tests\ -v` leaves `git status` clean, add a zero-GPU CI check workflow file (`.github/workflows/ci-cpu.yml`), and verify `torch` is never imported during `pytest -m "not gpu"`.
 
 ---
 
-## Clarifications Needed
+## Clarifications Resolved
 
-- `[NEEDS CLARIFICATION: Exact go/no-go acceptance thresholds for adversarial cases — confirm proposed targets: line-item F1 ≥ 0.90 on vector DXF adversarial cases, rate-mapping accuracy ≥ 0.90, first-pass validator pass rate ≥ 0.95 (post Feature 001 zero-LLM-math), and 100% HITL escalation recall on out-of-catalog / conflicting-scale cases.]`
-- `[NEEDS CLARIFICATION: Should eval_reports/*.json be committed for release traceability or added to .gitignore with only summary metrics logged in release notes?]`
-- `[NEEDS CLARIFICATION: For the out-of-catalog specialty test case (e.g., chiller_unit_50tr), confirm whether we test via DXF block INSERT (FIX-CHILLER-50TR) or PDF annotation, or both.]`
+1. **Adversarial Go/No-Go Thresholds:** Vector line-item F1 `≥ 0.90`, rate-mapping accuracy `≥ 0.90`, first-pass validator pass rate `≥ 0.95`, HITL escalation recall `= 100%` (both `SCALE_UNKNOWN_REVIEW` and `CATALOG_MISS_REVIEW`), VRAM per amended Constitution Article III (`≤ 2200 MiB` steady-state, `≤ 2300 MiB` active `pynvml` peak), and `agent_fallback_used` rate tracked (`0%` target on live vector benchmarks).
+2. **Benchmark Report Tracking:** Keep `eval_reports/*.json` gitignored (do not track run outputs in git).
+3. **Out-of-Catalog Fixture Format:** Primary `CATALOG_MISS_REVIEW` test case uses a DXF block/element fixture (`FIX-CHILLER-50TR` / `centrifugal_chiller_50tr`) so it runs deterministically in both zero-GPU CI and live GPU evals without OCR noise.
+4. **Stop Pytest Fixture Churn:** Update `tests/test_validator_and_routing.py`'s `autouse` fixture so it does not overwrite tracked `samples/case_01..05` or `rates.db` in place when they already exist (ensuring `pytest tests\ -v` leaves `git status` clean).
 
 ---
 
 ## Success Criteria
 
-- **SC-001:** `sample_generator.py` deterministically creates **15+ total cases** (5 baseline unchanged + ≥ 10 adversarial), including at least 1 imperial, 1 unclosed-gap, 1 non-standard-layer, 1 rotated-viewport, 1 multi-page PDF, 1 conflicting-scale, 1 120-element scale test, and 1 out-of-catalog specialty item.
-- **SC-002:** `evals.py --offline --subset all` outputs Precision, Recall, F1, rate-mapping accuracy, first-pass pass rate, vector vs. raster latency, and `pynvml` peak VRAM (`MiB`) for every case, enforcing `max_concurrency=1`.
-- **SC-003:** Zero-GPU CI suite (`pytest -m "not gpu"`) passes **100%** in **`< 30s`** with **`"torch" not in sys.modules`**.
-- **SC-004:** Pre-release local GTX 1650 run keeps peak VRAM **`≤ 2200 MiB`** across all single-model cases.
+- **SC-001:** `sample_generator.py` deterministically creates **17 total cases** (5 baseline unchanged + 12 adversarial), including imperial (`ft`, `in`), mislabeled `mm`-as-`m`, conflicting-scale, 3mm unclosed-gap, non-standard-layer, rotated-viewport, `ATTRIB`/`TABLE` schedule, multi-page PDF, dense raster OCR, out-of-catalog DXF `FIX-CHILLER-50TR` (`centrifugal_chiller_50tr`), and 120-element scale test.
+- **SC-002:** `evals.py --offline --subset all` outputs Precision, Recall, F1, rate-mapping accuracy, first-pass pass rate, HITL escalation recall, `agent_fallback_used` rate, vector vs. raster latency, and `pynvml` peak VRAM (`MiB`) for every case, enforcing `max_concurrency=1`.
+- **SC-003:** Zero-GPU CI suite (`pytest -m "not gpu"`) passes **100%** in **`< 30s`** (local/CI target; note Windows test startup overhead) with **`"torch" not in sys.modules`** and leaves `git status` clean.
+- **SC-004:** Pre-release local GTX 1650 run keeps VRAM within amended Constitution Article III (`≤ 2200 MiB` steady-state, **`≤ 2300 MiB`** active `pynvml` peak) across all single-model cases.

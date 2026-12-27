@@ -655,11 +655,39 @@ def init_rates_db(
     db_path: Path | str | None = None,
     json_path: Path | str | None = None,
     currency: str | None = None,
+    *,
+    force_reseed: bool = False,
 ) -> Path:
     """Create, migrate, and idempotently seed rates.db (FTS5, assemblies, 3 rate books) + JSON mirror."""
     db_file = Path(db_path or os.getenv("RATES_DB_PATH", str(DEFAULT_DB_PATH)))
     json_file = Path(json_path or os.getenv("RATES_JSON_PATH", str(DEFAULT_JSON_PATH)))
     curr = currency or os.getenv("DEFAULT_CURRENCY", DEFAULT_CURRENCY)
+
+    if not force_reseed and db_file.exists() and json_file.exists():
+        chk = sqlite3.connect(db_file)
+        try:
+            has_mig = chk.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone()
+            if has_mig is not None:
+                mig_ok = chk.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version=?", (MIGRATION_VERSION,)
+                ).fetchone()
+                if mig_ok is not None:
+                    rb_cnt = chk.execute("SELECT COUNT(*) FROM rate_books").fetchone()[0]
+                    r_cnt = chk.execute("SELECT COUNT(*) FROM material_rates_v2").fetchone()[0]
+                    a_cnt = chk.execute("SELECT COUNT(*) FROM rate_assemblies").fetchone()[0]
+                    if (
+                        rb_cnt >= len(SEED_RATE_BOOKS)
+                        and r_cnt >= len(SEED_RATES) * len(SEED_RATE_BOOKS)
+                        and a_cnt >= len(SEED_ASSEMBLIES) * len(SEED_RATE_BOOKS)
+                    ):
+                        return db_file
+        except sqlite3.Error:
+            pass
+        finally:
+            chk.close()
+
     now_iso = datetime.now(timezone.utc).isoformat()
 
     db_file.parent.mkdir(parents=True, exist_ok=True)

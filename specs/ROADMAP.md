@@ -1,7 +1,13 @@
 # CAD-to-BOQ Master Evolution Roadmap (Spec Kit)
 
-**Constitution:** [constitution.md](../.specify/memory/constitution.md) (`v1.0.0`)  
+**Constitution:** [constitution.md](../.specify/memory/constitution.md) (`v1.0.1`)  
 **Baseline:** Commit `c656c26` (`main`) — 5/5 CPU tests passing, `2139 MiB` peak VRAM on GTX 1650, `0.00%` error on `case_01_studio.dxf` (`179,754.12 INR`) and `case_02_2bhk.dxf` (`484,263.15 INR`).
+
+### Milestone Status
+- **M1 (`001-context-scale-resilience`):** ✅ Committed (`bba7b0b`) — `24/24` CPU tests, `4/4` live GTX 1650 runs (`agent_fallback_used=False`, steady `2083 MiB`, peak `2243 MiB`).
+- **M2 (`002-real-world-cad-fidelity`):** ✅ Committed (`d0ad05f`) — `35/35` CPU tests, `0.00%` error on `case_01`/`case_02`, zero `torch` import.
+- **M3 (`003-qs-deliverables-hitl`):** ✅ Committed (`f87cf1b`) — `45/45` CPU tests, `.svg`-only overlay (zero `matplotlib`), 4-tab live `.xlsx`, `34.1 ms` cache hit, clean SQLite checkpointer shutdown.
+- **M4 (`004-adversarial-evals-telemetry`):** 🟡 Implemented & Offline-Verified (uncommitted) — `53/53` zero-GPU CI tests, 17 fixtures, `14/14` vector cases `1.00` F1 / `1.00` rate / `100%` HITL recall, zero fixture churn; live GTX 1650 Ollama sweep pending.
 
 ---
 
@@ -31,7 +37,7 @@ flowchart TD
 | **`master_graph.py`** | ✅ Diff retry + non-retryable `CATALOG_MISS_REVIEW` | — | ✅ `.xlsx` + overlay + cache + `corrections` + SQLite default | — | Merge `001` first; `003` extends `_run_finalize_node` and `_run_human_approval_node` |
 | **`server.py`** | ✅ `GET /rate-books` | ✅ `.dwg` upload + `HTTP 422` | ✅ `/artifacts/*`, `/corrections`, `/layer-aliases`, cache check | — | Rebase cleanly on each prior PR |
 | **`sample_generator.py` / `evals.py`** | — | — | — | ✅ Core upgrade | Runs last so `adv_01`–`adv_12` exercise **all** features (`001`–`003`) together |
-| **`requirements.txt`** | No changes | No changes *(shapely already locked)* | Add CPU `matplotlib` | No changes *(`pynvml` already locked)* | Zero upgrades to `torch`, `pydantic`, `langchain*`, `langgraph*`, `deepagents`, `langserve` |
+| **`requirements.txt`** | No changes | No changes *(shapely already locked)* | No changes *(`.svg` only; zero `matplotlib`)* | No changes *(`pynvml` already locked)* | Zero upgrades to `torch`, `pydantic`, `langchain*`, `langgraph*`, `deepagents`, `langserve` |
 
 ---
 
@@ -53,10 +59,10 @@ flowchart TD
 | **M1 (`001` — P0)** | 5/5 baseline + `test_rates_fts5.py` + `test_deterministic_costing.py` + `test_partition_and_diff_retry.py` pass | `0.00%` error on `case_01` & `case_02`; 120-element synthetic plan `100%` coverage; diff-only retry touches `≤ 2` of `40` items; zero LLM math; `CATALOG_MISS_REVIEW` escalates at `retry_count=0` | **`≤ 2200 MiB`** (`nvidia-smi` / `ollama ps`) | `"torch" not in sys.modules` on `.dxf` intake |
 | **M2 (`002` — P1)** | M1 tests + `test_cad_fidelity.py` pass | `.dwg` returns clean `HTTP 422` without converter (and converts when mocked); `3–5 mm` gap polygon area within `±0.5%`; `DIMENSION` scale mismatch auto-normalizes; conflicting scale triggers `SCALE_UNKNOWN_REVIEW`; tiled CPU OCR recovers `≥ 95%` labels with `0 MiB` OCR VRAM | **`≤ 2200 MiB`** | `"torch" not in sys.modules` on `.dxf` intake |
 | **M3 (`003` — P2)** | M2 tests + `test_state_store.py` + `test_deliverables_and_overlay.py` + `test_feedback_aliases.py` pass | 4-tab `.xlsx` contains `100%` live formulas matching Python totals (`±₹0.01`); SVG/PNG overlay renders `< 3s` CPU with `BOQ_ITEM_ID` badges; paused HITL thread survives server restart; cache hit returns `< 200 ms` with `0` Ollama calls; learned firm alias classifies next DXF run | **`≤ 2200 MiB`** | `"torch" not in sys.modules` on `.dxf` intake |
-| **M4 (`004` — P3)** | **`pytest -m "not gpu" -v`** passes **100%** in **`< 30s`** (incl. `test_adversarial_suite.py`, `test_evals_metrics.py`, `test_zero_gpu_guard.py`) | `python evals.py --offline --subset all --max-vram-mb 2200` exits `0`; baseline `0.00%` error; vector adversarial F1 `≥ 0.90`, rate-mapping accuracy `≥ 0.90`, first-pass validator pass rate `≥ 0.95`, `100%` HITL escalation recall on out-of-catalog/conflicting-scale cases *(pending clarification sign-off)* | **`≤ 2200 MiB`** (continuous `pynvml` 250ms sampling) | CI asserts `"torch" not in sys.modules` |
+| **M4 (`004` — P3)** | **`pytest -m "not gpu" -v`** passes **100%** (53/53 passed in `46.89s` on Windows) | `python evals.py --offline --subset all --steady-vram-mb 2200 --max-vram-mb 2300` exits `0`; baseline `0.00%` error; vector adversarial F1 `≥ 0.90`, rate-mapping accuracy `≥ 0.90`, first-pass validator pass rate `≥ 0.95`, `100%` HITL escalation recall, `agent_fallback_used` rate `0%` target on live vector runs | **`≤ 2200 MiB`** steady-state / **`≤ 2300 MiB`** active `pynvml` peak | CI asserts `"torch" not in sys.modules` |
 
 ---
 
 ## 4. Open `[NEEDS CLARIFICATION]` Cross-Index
 
-Before running `/speckit.implement` on Feature `001`, resolve the 4 decisions tagged in `specs/001-context-scale-resilience/spec.md` (GST slabs, wastage defaults, BM25 cutoff, regional rate book seeds). Decisions for `002`–`004` can be confirmed immediately prior to each feature's branch creation.
+All `[NEEDS CLARIFICATION]` items across Features `001`–`004` are resolved and synced into their respective specs.

@@ -2,6 +2,14 @@
   "case_01_studio.dxf": {
     "file_path": "samples\\case_01_studio.dxf",
     "description": "1-room studio apartment (DXF metric)",
+    "suite": "baseline",
+    "modality": "vector",
+    "tags": [
+      "baseline"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2,
     "currency": "INR",
     "expected_elements": [
       {
@@ -56,6 +64,14 @@
   "case_02_2bhk.dxf": {
     "file_path": "samples\\case_02_2bhk.dxf",
     "description": "2BHK residential floor plan (DXF metric)",
+    "suite": "baseline",
+    "modality": "vector",
+    "tags": [
+      "baseline"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2,
     "currency": "INR",
     "expected_elements": [
       {
@@ -119,6 +135,14 @@
   "case_03_office.dxf": {
     "file_path": "samples\\case_03_office.dxf",
     "description": "Small office suite with drywall & glass doors (DXF metric)",
+    "suite": "baseline",
+    "modality": "vector",
+    "tags": [
+      "baseline"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2,
     "currency": "INR",
     "expected_elements": [
       {
@@ -182,6 +206,14 @@
   "case_04_scanned_plan.pdf": {
     "file_path": "samples\\case_04_scanned_plan.pdf",
     "description": "Rasterized retail kiosk plan (PDF OCR/vision path)",
+    "suite": "baseline",
+    "modality": "raster",
+    "tags": [
+      "baseline"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2,
     "currency": "INR",
     "expected_elements": [
       {
@@ -227,10 +259,628 @@
   "case_05_corrupted_edge.pdf": {
     "file_path": "samples\\case_05_corrupted_edge.pdf",
     "description": "Unscaled/ambiguous draft PDF (HITL interrupt edge case)",
+    "suite": "baseline",
+    "modality": "vector",
+    "tags": [
+      "baseline"
+    ],
+    "expects_hitl_interrupt": true,
+    "expected_hitl_codes": [
+      "SCALE_UNKNOWN_REVIEW"
+    ],
+    "expected_max_retries": 0,
+    "currency": "INR",
+    "expected_elements": [],
+    "expected_subtotal": 0.0,
+    "expected_grand_total": 0.0
+  },
+  "adv_01_imperial_ft.dxf": {
+    "file_path": "samples\\adv_01_imperial_ft.dxf",
+    "description": "Imperial feet DXF ($INSUNITS=2)",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 64.01,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 92814.5
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 27.87,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 31214.4
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 9500.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 7200.0
+      }
+    ],
+    "expected_subtotal": 140728.9,
+    "expected_grand_total": 174363.1,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "imperial",
+      "feet"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_02_imperial_in.dxf": {
+    "file_path": "samples\\adv_02_imperial_in.dxf",
+    "description": "Imperial inches DXF ($INSUNITS=1)",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.96,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 88392.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.77,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 27742.4
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 9500.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 7200.0
+      }
+    ],
+    "expected_subtotal": 132834.4,
+    "expected_grand_total": 164581.82,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "imperial",
+      "inches"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_03_mislabeled_mm_as_m.dxf": {
+    "file_path": "samples\\adv_03_mislabeled_mm_as_m.dxf",
+    "description": "Mislabeled mm-as-m DXF with consistent DIMENSIONs",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 87000.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 26880.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 9500.0
+      }
+    ],
+    "expected_subtotal": 123380.0,
+    "expected_grand_total": 152867.82,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "scale_mismatch",
+      "auto_normalize"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_04_conflicting_scale.dxf": {
+    "file_path": "samples\\adv_04_conflicting_scale.dxf",
+    "description": "Conflicting DIMENSIONs -> SCALE_UNKNOWN_REVIEW",
     "currency": "INR",
     "expected_elements": [],
     "expected_subtotal": 0.0,
     "expected_grand_total": 0.0,
-    "expects_hitl_interrupt": true
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "scale_conflict",
+      "hitl"
+    ],
+    "expects_hitl_interrupt": true,
+    "expected_hitl_codes": [
+      "SCALE_UNKNOWN_REVIEW"
+    ],
+    "expected_max_retries": 0
+  },
+  "adv_05_unclosed_gaps_3mm.dxf": {
+    "file_path": "samples\\adv_05_unclosed_gaps_3mm.dxf",
+    "description": "Unclosed 3mm gaps -> shapely snap & polygonize",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 87000.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 26880.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 9500.0
+      }
+    ],
+    "expected_subtotal": 123380.0,
+    "expected_grand_total": 152867.82,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "shapely",
+      "unclosed_gaps"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_06_nonstandard_layers.dxf": {
+    "file_path": "samples\\adv_06_nonstandard_layers.dxf",
+    "description": "Non-standard firm CAD layers for alias override",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 87000.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 26880.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 9500.0
+      }
+    ],
+    "expected_subtotal": 123380.0,
+    "expected_grand_total": 152867.82,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "nonstandard_layers",
+      "layer_alias"
+    ],
+    "suggested_aliases": [
+      {
+        "layer_pattern": "ARCH_MASONRY_INT",
+        "category": "wall",
+        "subtype": "brick_wall_200mm"
+      },
+      {
+        "layer_pattern": "Z_SLAB_AREA",
+        "category": "room",
+        "subtype": "vitrified_tile_flooring"
+      },
+      {
+        "layer_pattern": "DR_TIMBER_900",
+        "category": "door",
+        "subtype": "flush_door_900mm"
+      }
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_07_rotated_viewport.dxf": {
+    "file_path": "samples\\adv_07_rotated_viewport.dxf",
+    "description": "30-degree rotated floor plan & blocks",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 87000.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 26880.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 9500.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 7200.0
+      }
+    ],
+    "expected_subtotal": 130580.0,
+    "expected_grand_total": 161788.62,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "rotated_geometry"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_08_door_schedule_attribs.dxf": {
+    "file_path": "samples\\adv_08_door_schedule_attribs.dxf",
+    "description": "INSERT ATTRIBs & door/window schedule specs",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 87000.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 26880.0
+      },
+      {
+        "category": "door",
+        "subtype": "teak_panel_door_1000mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-PNL-1000",
+        "unit_rate": 18500.0,
+        "line_total": 18500.0
+      },
+      {
+        "category": "window",
+        "subtype": "upvc_dgu_1500mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "WIN-UPVC-1500",
+        "unit_rate": 11800.0,
+        "line_total": 11800.0
+      }
+    ],
+    "expected_subtotal": 144180.0,
+    "expected_grand_total": 178639.02,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "attribs",
+      "schedule"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_09_multipage_mixed.pdf": {
+    "file_path": "samples\\adv_09_multipage_mixed.pdf",
+    "description": "3-page mixed vector/raster/schedule PDF",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 72.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 104400.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 48.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 53760.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 19000.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 14400.0
+      }
+    ],
+    "expected_subtotal": 191560.0,
+    "expected_grand_total": 237342.84,
+    "suite": "adversarial",
+    "modality": "mixed",
+    "tags": [
+      "multipage",
+      "mixed_pdf"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_10_dense_raster_labels.pdf": {
+    "file_path": "samples\\adv_10_dense_raster_labels.pdf",
+    "description": "High-density small-font scanned PDF (tiled OCR)",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 90.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 130500.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 36.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 40320.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 19000.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 14400.0
+      },
+      {
+        "category": "fixture",
+        "subtype": "wc_wall_hung",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "FIX-WC-STD",
+        "unit_rate": 14500.0,
+        "line_total": 14500.0
+      }
+    ],
+    "expected_subtotal": 218720.0,
+    "expected_grand_total": 270994.08,
+    "suite": "adversarial",
+    "modality": "raster",
+    "tags": [
+      "raster",
+      "ocr_stress"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_11_out_of_catalog_specialty.dxf": {
+    "file_path": "samples\\adv_11_out_of_catalog_specialty.dxf",
+    "description": "Out-of-catalog DXF FIX-CHILLER-50TR -> CATALOG_MISS_REVIEW",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200"
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600"
+      },
+      {
+        "category": "other",
+        "subtype": "centrifugal_chiller_50tr",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "UNRESOLVED"
+      }
+    ],
+    "expected_subtotal": 0.0,
+    "expected_grand_total": 0.0,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "catalog_miss",
+      "hitl",
+      "specialty_item"
+    ],
+    "expects_hitl_interrupt": true,
+    "expected_hitl_codes": [
+      "CATALOG_MISS_REVIEW"
+    ],
+    "expected_max_retries": 0
+  },
+  "adv_12_large_120_elements.dxf": {
+    "file_path": "samples\\adv_12_large_120_elements.dxf",
+    "description": "122-element commercial plan exercising partitioning",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 360.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 522000.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 800.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 896000.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 40.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 380000.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 40.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 288000.0
+      },
+      {
+        "category": "fixture",
+        "subtype": "wc_wall_hung",
+        "quantity": 40.0,
+        "unit": "nos",
+        "rate_code": "FIX-WC-STD",
+        "unit_rate": 14500.0,
+        "line_total": 580000.0
+      }
+    ],
+    "expected_subtotal": 2666000.0,
+    "expected_grand_total": 3303174.0,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "scale_120",
+      "partitioning"
+    ],
+    "expected_min_elements": 120,
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
   }
 }

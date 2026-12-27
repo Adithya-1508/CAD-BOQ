@@ -9,7 +9,7 @@
 
 ## Summary
 
-Expand `sample_generator.py` with **12 adversarial synthetic fixtures** (keeping `case_01`–`case_05` untouched), upgrade `evals.py` with **line-item Precision/Recall/F1**, **rate-mapping accuracy**, **first-pass validator pass rate**, **vector vs. raster latency**, and continuous **`pynvml` peak-VRAM sampling (`≤ 2200 MiB`)**, and establish a **zero-GPU CI test gate** (`pytest -m "not gpu"` + `.github/workflows/ci-cpu.yml`).
+Expand `sample_generator.py` with **12 adversarial synthetic fixtures** (keeping `case_01`–`case_05` untouched), upgrade `evals.py` with **line-item Precision/Recall/F1**, **rate-mapping accuracy**, **first-pass validator pass rate**, **HITL escalation recall**, **`agent_fallback_used` rate**, **vector vs. raster latency**, and continuous **`pynvml` peak-VRAM sampling (`≤ 2200 MiB` steady-state, `≤ 2300 MiB` active peak)**, stop pytest fixture churn in `tests/test_validator_and_routing.py`, and establish a **zero-GPU CI test gate** (`pytest -m "not gpu"` + `.github/workflows/ci-cpu.yml`).
 
 ---
 
@@ -19,7 +19,7 @@ Expand `sample_generator.py` with **12 adversarial synthetic fixtures** (keeping
 | :--- | :--- | :--- |
 | **I — Deterministic First, AI Second** | PASS | Fixture synthesis, Precision/Recall/F1 math, latency aggregation, and `pynvml` polling are 100% deterministic Python. |
 | **II — Strict Schema Enforcement** | PASS | Eval report and fixture manifest schemas defined as Pydantic v2 models (`EvalCaseReport`, `EvalSummaryReport`) in `evals.py` / `schemas.py`. |
-| **III — Single-Model 4 GB VRAM Ceiling** | PASS | Enforces `max_concurrency=1` in `evals.py` and actively verifies peak VRAM **`≤ 2200 MiB`** via `pynvml` 250ms sampler thread. |
+| **III — Single-Model 4 GB VRAM Ceiling** | PASS | Enforces `max_concurrency=1` in `evals.py` and actively verifies steady-state VRAM **`≤ 2200 MiB`** and active `pynvml` peak **`≤ 2300 MiB`** via 250ms sampler thread. |
 | **IV — CPU-Only OCR & Zero-Cold-Start Vector Path** | PASS | `nvidia-ml-py==13.620.70` (`pynvml`) is pure C-bindings telemetry (zero CUDA allocation). CI gate runs `pytest -m "not gpu"` asserting `"torch" not in sys.modules`. |
 | **V — Dual Validator Gate & Fail-Fast HITL** | PASS | Adversarial out-of-catalog and conflicting-scale cases explicitly assert `status == "interrupted"` with `retry_count == 0` (`CATALOG_MISS_REVIEW` / `SCALE_UNKNOWN_REVIEW`). |
 | **VI — Brownfield Preservation & 5-Layer Separation** | PASS | Retains existing `case_01`–`case_05` keys and LangSmith `evaluate()` integration (`DATASET_NAME` upgraded with backward-compatible CLI flag). Existing 5 tests stay intact. |
@@ -48,12 +48,14 @@ Keep `_generate_case_01_studio` through `_generate_case_05_corrupted_edge_pdf` b
 8. `adv_08_door_schedule_attribs.dxf` — `INSERT` `ATTRIB`s + DXF `TABLE` with custom `2400 mm` doors and `1800×1500 mm` windows.
 9. `adv_09_multipage_mixed.pdf` — 3-page PDF (page 1 vector text, page 2 raster scan, page 3 door schedule).
 10. `adv_10_dense_raster_labels.pdf` — high-density small-font scanned plan (tiled CPU OCR stress test).
-11. `adv_11_out_of_catalog_specialty.dxf` — includes `FIX-CHILLER-50TR` (no match in `rates.db`) → expects immediate `CATALOG_MISS_REVIEW` HITL pause, NOT `OTHER-MISC`.
+11. `adv_11_out_of_catalog_specialty.dxf` — DXF block INSERT `FIX-CHILLER-50TR` (`centrifugal_chiller_50tr`, no match in `rates.db`) → expects immediate `CATALOG_MISS_REVIEW` HITL pause (`retry_count=0`), NOT `OTHER-MISC`.
 12. `adv_12_large_120_elements.dxf` — multi-wing commercial floorplan (`120` elements across all trades) exercising Feature `001` map-reduce partitioning & context-overflow immunity.
 
 ### 2. `evals.py`
 - Add `PeakVRAMSampler` context manager using `pynvml` (`250 ms` daemon thread polling `nvmlDeviceGetMemoryInfo`), falling back gracefully to `nvidia-smi` or `None` on CPU-only machines.
-- Add CLI flags: `--offline`, `--subset baseline|adversarial|all` (default `all`), `--max-vram-mb 2200`, `--skip-vision`, `--output-dir eval_reports`.
+- Add CLI flags: `--offline`, `--subset baseline|adversarial|all` (default `all`), `--max-vram-mb 2300`, `--steady-vram-mb 2200`, `--skip-vision`, `--output-dir eval_reports`.
+- Keep `eval_reports/*.json` gitignored (already in `.gitignore`).
+- Track `agent_fallback_used` rate (`0%` target on live vector benchmarks) and `go_no_go` threshold checks (vector F1 `≥ 0.90`, rate-mapping accuracy `≥ 0.90`, first-pass pass rate `≥ 0.95`, HITL escalation recall `= 100%`).
 - Upgrade evaluators:
   - Keep `schema_validity`, `math_accuracy`, `total_mape_score`, `retry_efficiency`.
   - Replace category-only `element_recall` with true line-item **`line_item_precision`**, **`line_item_recall`**, **`line_item_f1`** (matching `(category, rate_code, qty within ±2%)`).

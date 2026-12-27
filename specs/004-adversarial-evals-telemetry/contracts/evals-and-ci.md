@@ -3,14 +3,17 @@
 ## 1. CLI Contract: `evals.py`
 
 ```powershell
-# Fast baseline regression check (5 cases, offline, strict VRAM gate)
-python evals.py --offline --subset baseline --max-vram-mb 2200
+# Fast baseline regression check (5 cases, offline, amended Article III VRAM gate)
+python evals.py --offline --subset baseline --steady-vram-mb 2200 --max-vram-mb 2300
 
 # Full 17-case adversarial pre-release sweep (uploads to LangSmith if key set)
-python evals.py --subset all --max-vram-mb 2200 --output-dir eval_reports
+python evals.py --subset all --steady-vram-mb 2200 --max-vram-mb 2300 --output-dir eval_reports
 
 # Vector-only rapid iteration
 python evals.py --offline --subset adversarial --skip-vision
+
+# Deterministic CPU-only offline check (zero Ollama / zero GPU required)
+python evals.py --offline --deterministic --subset all
 ```
 
 **Exit Codes:**
