@@ -16,9 +16,9 @@ __pycache__/
 .cache_renders/
 outputs/
 uploads/
-checkpoints.db
-checkpoints.db-wal
-checkpoints.db-shm
+checkpoints.db*
+boq_state.db*
+eval_reports/*.json
 *.pt
 *.onnx
 

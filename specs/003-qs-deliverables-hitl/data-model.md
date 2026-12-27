@@ -18,6 +18,7 @@ class LayerAlias(BaseModel):
     category: ElementCategory
     subtype: str
     default_rate_code: str | None = None
+    client_id: str = Field(default="default")
     notes: str = ""
 
 
@@ -43,7 +44,7 @@ class CorrectionEntry(BaseModel):
 | Existing Model | Added Optional Fields |
 | :--- | :--- |
 | `HumanDecision` | `layer_aliases: list[LayerAlias] = Field(default_factory=list)` |
-| `GenerateBOQRequest` | `force_refresh: bool = False`, `export_png_overlay: bool = True` |
+| `GenerateBOQRequest` | `force_refresh: bool = False`, `client_id: str = "default"` |
 | `BOQWorkflowState` | `cache_hit: bool`, `file_sha256: str`, `overlay_artifacts: dict[str, str]` |
 
 ---
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS run_cache (
 
 CREATE TABLE IF NOT EXISTS corrections (
     correction_id       TEXT PRIMARY KEY,
+    client_id           TEXT NOT NULL DEFAULT 'default',
     thread_id           TEXT NOT NULL,
     element_id          TEXT NOT NULL,
     original_rate_code  TEXT,
@@ -97,10 +99,11 @@ CREATE TABLE IF NOT EXISTS corrections (
     notes               TEXT NOT NULL DEFAULT '',
     created_at          TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_corrections_element ON corrections(element_id);
+CREATE INDEX IF NOT EXISTS idx_corrections_element ON corrections(client_id, element_id);
 
 CREATE TABLE IF NOT EXISTS layer_aliases (
     alias_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id         TEXT NOT NULL DEFAULT 'default',
     layer_pattern     TEXT NOT NULL,
     category          TEXT NOT NULL,
     subtype           TEXT NOT NULL,
@@ -110,7 +113,7 @@ CREATE TABLE IF NOT EXISTS layer_aliases (
     active            INTEGER NOT NULL DEFAULT 1,
     created_at        TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_aliases_active ON layer_aliases(active, layer_pattern);
+CREATE INDEX IF NOT EXISTS idx_aliases_active ON layer_aliases(client_id, active, layer_pattern);
 
 CREATE TABLE IF NOT EXISTS meta_counters (
     key   TEXT PRIMARY KEY,

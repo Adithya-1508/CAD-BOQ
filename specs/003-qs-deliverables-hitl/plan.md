@@ -9,7 +9,7 @@
 
 ## Summary
 
-Add audit-ready **4-tab formula-live `.xlsx` exports** (`openpyxl`), **CPU trade-color-coded visual overlays** (`ezdxf.addons.drawing.svg` + `matplotlib` PNG), **persistent SQLite job storage + SHA-256 content-hash caching**, default **`CHECKPOINTER_TYPE=sqlite`**, and a **deterministic HITL feedback/layer-alias store** (`boq_state.db`) wired into `/resume-boq` and `intake_chain.py`. Keeping `boq_state.db` separate from `rates.db` and `checkpoints.db` eliminates SQLite write-lock contention.
+Add audit-ready **4-tab formula-live `.xlsx` exports** (`openpyxl`), **CPU trade-color-coded `.svg` visual overlays** (`ezdxf.addons.drawing.svg` for DXF/DWG and lightweight `PyMuPDF` SVG annotation overlay for PDF — **zero new pip dependencies**, no `matplotlib`), **persistent SQLite job storage + SHA-256 content-hash caching**, default **`CHECKPOINTER_TYPE=sqlite`**, and a **deterministic HITL feedback/layer-alias store** (`boq_state.db`, scoped by `client_id="default"`) wired into `/resume-boq` and `intake_chain.py`. Keeping `boq_state.db` separate from `rates.db` and `checkpoints.db` eliminates SQLite write-lock contention.
 
 ---
 
@@ -31,11 +31,11 @@ Add audit-ready **4-tab formula-live `.xlsx` exports** (`openpyxl`), **CPU trade
 | Package | Status | Purpose |
 | :--- | :--- | :--- |
 | `openpyxl==3.1.5` | **Already installed** (`requirements.lock.txt`) | 4-tab formula-live `.xlsx` export |
-| `ezdxf==1.4.5` (`addons.drawing.svg`) | **Already installed** | Zero-dependency CPU SVG traceability overlay |
-| `matplotlib>=3.9,<3.11` | **NEW (CPU-only)** — not yet in `requirements.lock.txt` (verified `find_spec("matplotlib") == False`) | Headless `Agg` PNG overlay export via `ezdxf.addons.drawing.matplotlib` |
+| `ezdxf==1.4.5` (`addons.drawing.svg`) | **Already installed** | Zero-dependency CPU SVG traceability overlay for DXF/DWG |
+| `pymupdf==2.1` | **Already installed** | Zero-dependency CPU SVG annotation overlay for PDF plans |
 | `sqlite3`, `hashlib` | Python 3.11 stdlib | Persistent jobs, SHA-256 cache, `corrections`, `layer_aliases` |
 
-> **Dependency Freeze Rule:** Pin exact resolved `matplotlib` version in `requirements.txt` and refresh `requirements.lock.txt` only during Feature `003` implementation — do **not** touch `torch`, `pydantic`, `langchain*`, `langgraph*`, `deepagents`, or `langserve`.
+> **Zero New Dependencies:** `matplotlib` is intentionally **not** installed (`.svg`-only overlay locked). `requirements.txt` and `requirements.lock.txt` stay untouched.
 
 ---
 
@@ -48,7 +48,7 @@ Add audit-ready **4-tab formula-live `.xlsx` exports** (`openpyxl`), **CPU trade
   2. **Detailed BOQ** (line items with live `=QTY*RATE` or `=QTY*(1+WASTAGE_PCT)*RATE` formulas, `=SUM(...)` subtotal, linked contingency/GST/grand total, trade styling, frozen header, auto-filter, column widths).
   3. **Assumptions & Deductions** (`gross_area_m2`, `opening_deduction_m2`, `net_area_m2` schedule from Feature `002`, active scale source, firm aliases applied, warnings).
   4. **Audit Trail** (validator pass/fail codes, retry count, agent `write_todos`, human reviewer decisions, execution log timestamps).
-- `overlay_renderer.py` *(new small module)*: `render_traceability_overlay(file_path, inventory, boq, out_dir, thread_id, fmt="svg")` using `ezdxf.addons.drawing` (CPU `Agg` backend for PNG, native SVG backend for SVG), color-coded per trade (`wall=#E53935`, `door=#1E88E5`, `window=#00ACC1`, `room=#43A047`, `ceiling=#8E24AA`, `fixture=#FB8C00`), stamping `BOQ_ITEM_ID` badges at element centroids/anchors.
+- `overlay_renderer.py` *(new small module)*: `render_traceability_overlay(file_path, inventory, boq, out_dir, thread_id) -> Path` using `ezdxf.addons.drawing.svg` for DXF/DWG and a lightweight `PyMuPDF` SVG annotation overlay for PDF plans (pure CPU, `.svg` only), color-coded per trade (`wall=#E53935`, `door=#1E88E5`, `window=#00ACC1`, `room=#43A047`, `ceiling=#8E24AA`, `fixture=#FB8C00`), stamping `BOQ_ITEM_ID` badges cleanly.
 
 ### 2. `schemas.py`
 - Add `LayerAlias`, `CorrectionEntry`, `CacheLookupResult`.

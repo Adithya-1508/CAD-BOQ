@@ -31,6 +31,8 @@ class IntakeRequest(BaseModel):
         description="If False (default), preserves gross masonry qty and exposes net_area_m2 separately (IS 1200).",
     )
     ocr_tile_dpi: int = Field(default=250, ge=150, le=400)
+    # Feature 003 additive optional client scope for firm layer aliases
+    client_id: str = Field(default="default")
 
 
 class ScaleCandidate(BaseModel):
@@ -283,6 +285,37 @@ class ValidationReport(BaseModel):
     audit_summary: str = ""
 
 
+class LayerAlias(BaseModel):
+    """Firm-specific CAD layer-to-trade mapping learned via HITL review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    layer_pattern: str = Field(..., description="Exact layer name (case-insensitive) or glob, e.g., ARCH_MASONRY_*")
+    category: ElementCategory
+    subtype: str
+    default_rate_code: str | None = None
+    client_id: str = Field(default="default")
+    notes: str = ""
+
+
+class CorrectionEntry(BaseModel):
+    """Audit record persisted whenever a human overrides BOQ items via /resume-boq."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correction_id: str
+    client_id: str = "default"
+    thread_id: str
+    element_id: str
+    original_rate_code: str | None = None
+    corrected_rate_code: str
+    original_unit: UnitType | None = None
+    corrected_unit: UnitType
+    reviewer: str
+    notes: str = ""
+    created_at: str
+
+
 class HumanDecision(BaseModel):
     """Operator decision payload for resuming an interrupted HITL workflow."""
 
@@ -292,6 +325,7 @@ class HumanDecision(BaseModel):
     reviewer: str = Field(default="local-operator")
     notes: str = Field(default="")
     override_boq: BOQEstimate | None = None
+    layer_aliases: list[LayerAlias] = Field(default_factory=list)
 
 
 class GenerateBOQRequest(BaseModel):
@@ -320,6 +354,9 @@ class GenerateBOQRequest(BaseModel):
     expand_assemblies: bool = False
     enable_wastage: bool = False
     partition_max_items: int = Field(default=12, ge=1, le=25)
+    # Feature 003 additive controls
+    force_refresh: bool = False
+    client_id: str = Field(default="default")
 
 
 class ResumeBOQRequest(BaseModel):
@@ -379,5 +416,9 @@ class BOQWorkflowState(TypedDict, total=False):
     # Final output & telemetry
     final_status: Literal["pending", "approved", "rejected", "failed"]
     output_artifacts: dict[str, str]
+    overlay_artifacts: dict[str, str]
+    cache_hit: bool
+    file_sha256: str
+    client_id: str
     vram_peaks_mb: Annotated[list[dict[str, Any]], add]
     execution_log: Annotated[list[str], add]

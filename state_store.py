@@ -1,0 +1,526 @@
+"""Persistent SQLite store (boq_state.db) for jobs, SHA-256 caching, corrections, and firm layer aliases.
+
+Uses @contextmanager connections with PRAGMA foreign_keys = ON, WAL mode, busy_timeout,
+and guaranteed conn.close() in finally: to prevent leaked handles on Windows/OneDrive.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DEFAULT_STATE_DB_PATH = Path(os.getenv("BOQ_STATE_DB_PATH", "boq_state.db"))
+DEFAULT_CLIENT_ID = "default"
+
+
+def _db_file(db_path: Path | str | None = None) -> Path:
+    return Path(db_path or os.getenv("BOQ_STATE_DB_PATH", str(DEFAULT_STATE_DB_PATH)))
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS jobs (
+            job_id       TEXT PRIMARY KEY,
+            thread_id    TEXT NOT NULL,
+            client_id    TEXT NOT NULL DEFAULT 'default',
+            status       TEXT NOT NULL CHECK (status IN ('queued', 'running', 'interrupted', 'completed', 'failed')),
+            file_path    TEXT NOT NULL DEFAULT '',
+            file_sha256  TEXT,
+            rate_book_id TEXT NOT NULL DEFAULT 'IN-BASE-2026',
+            cache_hit    INTEGER NOT NULL DEFAULT 0,
+            next_nodes   TEXT NOT NULL DEFAULT '[]',
+            error        TEXT,
+            artifacts    TEXT NOT NULL DEFAULT '{}',
+            created_at   REAL NOT NULL,
+            started_at   REAL,
+            finished_at  REAL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_thread ON jobs(thread_id)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS run_cache (
+            cache_key         TEXT PRIMARY KEY,
+            file_sha256       TEXT NOT NULL,
+            client_id         TEXT NOT NULL DEFAULT 'default',
+            rate_book_id      TEXT NOT NULL,
+            rate_book_version TEXT NOT NULL,
+            alias_revision    INTEGER NOT NULL DEFAULT 0,
+            thread_id         TEXT NOT NULL,
+            boq_json_path     TEXT NOT NULL,
+            artifacts_json    TEXT NOT NULL,
+            created_at        TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS corrections (
+            correction_id       TEXT PRIMARY KEY,
+            client_id           TEXT NOT NULL DEFAULT 'default',
+            thread_id           TEXT NOT NULL,
+            element_id          TEXT NOT NULL,
+            original_rate_code  TEXT,
+            corrected_rate_code TEXT NOT NULL,
+            original_unit       TEXT,
+            corrected_unit      TEXT NOT NULL,
+            reviewer            TEXT NOT NULL,
+            notes               TEXT NOT NULL DEFAULT '',
+            created_at          TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_corrections_element ON corrections(client_id, element_id)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS layer_aliases (
+            alias_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id         TEXT NOT NULL DEFAULT 'default',
+            layer_pattern     TEXT NOT NULL,
+            category          TEXT NOT NULL,
+            subtype           TEXT NOT NULL,
+            default_rate_code TEXT,
+            reviewer          TEXT NOT NULL,
+            notes             TEXT NOT NULL DEFAULT '',
+            active            INTEGER NOT NULL DEFAULT 1,
+            created_at        TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_aliases_active ON layer_aliases(client_id, active, layer_pattern)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS meta_counters (
+            key   TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute("INSERT OR IGNORE INTO meta_counters(key, value) VALUES ('alias_revision', 0)")
+    conn.commit()
+
+
+def init_state_store(db_path: Path | str | None = None) -> Path:
+    target = _db_file(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(target)
+    try:
+        _init_schema(conn)
+    finally:
+        conn.close()
+    return target
+
+
+@contextmanager
+def _connect(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
+    """Yield a WAL SQLite connection with foreign keys ON and guaranteed close()."""
+    target = _db_file(db_path)
+    if not target.exists():
+        init_state_store(target)
+    conn = sqlite3.connect(target)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_counters'"
+        ).fetchone()
+        if has_tbl is None:
+            _init_schema(conn)
+        yield conn
+    finally:
+        conn.close()
+
+
+# --- SHA-256 Hashing & Content-Hash Cache ---
+
+
+def compute_file_sha256(file_path: Path | str) -> str:
+    digest = hashlib.sha256()
+    with Path(file_path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compute_cache_key(
+    *,
+    file_sha256: str,
+    rate_book_id: str,
+    rate_book_version: str,
+    expand_assemblies: bool,
+    enable_wastage: bool,
+    alias_revision: int,
+    client_id: str = DEFAULT_CLIENT_ID,
+) -> str:
+    payload = json.dumps(
+        {
+            "file_sha256": file_sha256,
+            "client_id": client_id,
+            "rate_book_id": rate_book_id,
+            "rate_book_version": rate_book_version,
+            "expand_assemblies": bool(expand_assemblies),
+            "enable_wastage": bool(enable_wastage),
+            "alias_revision": int(alias_revision),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def get_cached_run(cache_key: str, db_path: Path | str | None = None) -> dict[str, Any] | None:
+    """Return cached approved run only if its artifact JSON still exists on disk."""
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM run_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+    if row is None:
+        return None
+    data = dict(row)
+    artifacts = json.loads(data.get("artifacts_json") or "{}")
+    json_path = Path(data["boq_json_path"])
+    if not json_path.exists():
+        return None
+    for art_path in artifacts.values():
+        if not Path(art_path).exists():
+            return None
+    data["artifacts"] = artifacts
+    return data
+
+
+def store_cached_run(
+    *,
+    cache_key: str,
+    file_sha256: str,
+    rate_book_id: str,
+    rate_book_version: str,
+    alias_revision: int,
+    thread_id: str,
+    boq_json_path: str,
+    artifacts: dict[str, str],
+    client_id: str = DEFAULT_CLIENT_ID,
+    db_path: Path | str | None = None,
+) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO run_cache
+                (cache_key, file_sha256, client_id, rate_book_id, rate_book_version,
+                 alias_revision, thread_id, boq_json_path, artifacts_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cache_key,
+                file_sha256,
+                client_id,
+                rate_book_id,
+                rate_book_version,
+                int(alias_revision),
+                thread_id,
+                boq_json_path,
+                json.dumps(artifacts),
+                now_iso,
+            ),
+        )
+        conn.commit()
+
+
+# --- Persistent Job Store ---
+
+
+def upsert_job(
+    *,
+    job_id: str,
+    thread_id: str,
+    status: str,
+    created_at: float,
+    file_path: str = "",
+    file_sha256: str | None = None,
+    rate_book_id: str = "IN-BASE-2026",
+    cache_hit: bool = False,
+    next_nodes: list[str] | None = None,
+    error: str | None = None,
+    artifacts: dict[str, str] | None = None,
+    started_at: float | None = None,
+    finished_at: float | None = None,
+    client_id: str = DEFAULT_CLIENT_ID,
+    db_path: Path | str | None = None,
+) -> None:
+    with _connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO jobs
+                (job_id, thread_id, client_id, status, file_path, file_sha256,
+                 rate_book_id, cache_hit, next_nodes, error, artifacts,
+                 created_at, started_at, finished_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                status=excluded.status,
+                file_sha256=COALESCE(excluded.file_sha256, jobs.file_sha256),
+                cache_hit=excluded.cache_hit,
+                next_nodes=excluded.next_nodes,
+                error=excluded.error,
+                artifacts=excluded.artifacts,
+                started_at=COALESCE(excluded.started_at, jobs.started_at),
+                finished_at=COALESCE(excluded.finished_at, jobs.finished_at)
+            """,
+            (
+                job_id,
+                thread_id,
+                client_id,
+                status,
+                file_path,
+                file_sha256,
+                rate_book_id,
+                int(cache_hit),
+                json.dumps(next_nodes or []),
+                error,
+                json.dumps(artifacts or {}),
+                float(created_at),
+                started_at,
+                finished_at,
+            ),
+        )
+        conn.commit()
+
+
+def get_job(job_id: str, db_path: Path | str | None = None) -> dict[str, Any] | None:
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["cache_hit"] = bool(d["cache_hit"])
+    d["next_nodes"] = json.loads(d.get("next_nodes") or "[]")
+    d["artifacts"] = json.loads(d.get("artifacts") or "{}")
+    return d
+
+
+def list_jobs(limit: int = 50, db_path: Path | str | None = None) -> list[dict[str, Any]]:
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (max(1, int(limit)),)
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["cache_hit"] = bool(d["cache_hit"])
+        d["next_nodes"] = json.loads(d.get("next_nodes") or "[]")
+        d["artifacts"] = json.loads(d.get("artifacts") or "{}")
+        out.append(d)
+    return out
+
+
+# --- Corrections, Layer Aliases & Atomic alias_revision Counter ---
+
+
+def get_alias_revision(db_path: Path | str | None = None) -> int:
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT value FROM meta_counters WHERE key = 'alias_revision'").fetchone()
+    return int(row[0]) if row else 0
+
+
+def record_corrections(
+    *,
+    thread_id: str,
+    entries: list[dict[str, Any]],
+    reviewer: str,
+    notes: str = "",
+    client_id: str = DEFAULT_CLIENT_ID,
+    db_path: Path | str | None = None,
+) -> int:
+    """Persist human BOQ item overrides and atomically bump alias_revision."""
+    if not entries:
+        return get_alias_revision(db_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for e in entries:
+                cid = f"corr-{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    """
+                    INSERT INTO corrections
+                        (correction_id, client_id, thread_id, element_id, original_rate_code,
+                         corrected_rate_code, original_unit, corrected_unit, reviewer, notes, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        client_id,
+                        thread_id,
+                        str(e["element_id"]),
+                        e.get("original_rate_code"),
+                        str(e["corrected_rate_code"]),
+                        e.get("original_unit"),
+                        str(e["corrected_unit"]),
+                        reviewer,
+                        e.get("notes") or notes,
+                        now_iso,
+                    ),
+                )
+            conn.execute("UPDATE meta_counters SET value = value + 1 WHERE key = 'alias_revision'")
+            rev = int(
+                conn.execute("SELECT value FROM meta_counters WHERE key = 'alias_revision'").fetchone()[0]
+            )
+            conn.commit()
+            return rev
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def list_corrections(
+    limit: int = 50,
+    client_id: str | None = None,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    with _connect(db_path) as conn:
+        if client_id:
+            rows = conn.execute(
+                "SELECT * FROM corrections WHERE client_id = ? ORDER BY created_at DESC LIMIT ?",
+                (client_id, max(1, int(limit))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM corrections ORDER BY created_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_layer_alias(
+    *,
+    layer_pattern: str,
+    category: str,
+    subtype: str,
+    default_rate_code: str | None = None,
+    reviewer: str = "local-operator",
+    notes: str = "",
+    client_id: str = DEFAULT_CLIENT_ID,
+    db_path: Path | str | None = None,
+) -> tuple[int, int]:
+    """Insert an active firm layer alias and atomically bump alias_revision.
+
+    Returns (alias_id, new_alias_revision).
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO layer_aliases
+                    (client_id, layer_pattern, category, subtype, default_rate_code,
+                     reviewer, notes, active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    client_id,
+                    layer_pattern.strip(),
+                    category.strip().lower(),
+                    subtype.strip(),
+                    default_rate_code,
+                    reviewer,
+                    notes,
+                    now_iso,
+                ),
+            )
+            alias_id = int(cur.lastrowid)
+            conn.execute("UPDATE meta_counters SET value = value + 1 WHERE key = 'alias_revision'")
+            rev = int(
+                conn.execute("SELECT value FROM meta_counters WHERE key = 'alias_revision'").fetchone()[0]
+            )
+            conn.commit()
+            return alias_id, rev
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def deactivate_layer_alias(alias_id: int, db_path: Path | str | None = None) -> tuple[bool, int]:
+    """Soft-deactivate a firm layer alias and atomically bump alias_revision if changed."""
+    with _connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                "UPDATE layer_aliases SET active = 0 WHERE alias_id = ? AND active = 1",
+                (int(alias_id),),
+            )
+            changed = cur.rowcount > 0
+            if changed:
+                conn.execute("UPDATE meta_counters SET value = value + 1 WHERE key = 'alias_revision'")
+            rev = int(
+                conn.execute("SELECT value FROM meta_counters WHERE key = 'alias_revision'").fetchone()[0]
+            )
+            conn.commit()
+            return changed, rev
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def list_layer_aliases(
+    *,
+    client_id: str = DEFAULT_CLIENT_ID,
+    active_only: bool = True,
+    db_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    with _connect(db_path) as conn:
+        if active_only:
+            rows = conn.execute(
+                """
+                SELECT * FROM layer_aliases
+                WHERE client_id = ? AND active = 1
+                ORDER BY alias_id DESC
+                """,
+                (client_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM layer_aliases WHERE client_id = ? ORDER BY alias_id DESC",
+                (client_id,),
+            ).fetchall()
+    return [{**dict(r), "active": bool(r["active"])} for r in rows]
+
+
+def match_layer_alias(
+    layer_name: str,
+    aliases: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return highest-precedence matching firm alias (exact match first, then glob; newest wins)."""
+    layer_u = (layer_name or "").strip().upper()
+    if not layer_u or not aliases:
+        return None
+    # Aliases are ordered newest-first (alias_id DESC). Check exact matches before globs.
+    for alias in aliases:
+        pat = str(alias.get("layer_pattern", "")).strip().upper()
+        if pat == layer_u:
+            return alias
+    for alias in aliases:
+        pat = str(alias.get("layer_pattern", "")).strip().upper()
+        if ("*" in pat or "?" in pat) and fnmatch.fnmatchcase(layer_u, pat):
+            return alias
+    return None

@@ -127,6 +127,11 @@ class JobRecord:
     result: dict[str, Any] | None = None
     error: str | None = None
     next_nodes: list[str] = field(default_factory=list)
+    file_path: str = ""
+    file_sha256: str | None = None
+    rate_book_id: str = "IN-BASE-2026"
+    cache_hit: bool = False
+    client_id: str = "default"
 
 
 @dataclass
@@ -182,18 +187,57 @@ class GPUGuard:
         self._worker_task = None
         logger.info("GPUGuard single-worker stopped.")
 
+    def _persist_job(self, rec: JobRecord) -> None:
+        try:
+            from state_store import upsert_job
+
+            state = (rec.result or {}).get("state") or {}
+            artifacts = state.get("output_artifacts") or state.get("overlay_artifacts") or {}
+            upsert_job(
+                job_id=rec.job_id,
+                thread_id=rec.thread_id,
+                client_id=rec.client_id,
+                status=rec.status,
+                file_path=rec.file_path,
+                file_sha256=rec.file_sha256 or state.get("file_sha256"),
+                rate_book_id=rec.rate_book_id,
+                cache_hit=rec.cache_hit,
+                next_nodes=rec.next_nodes,
+                error=rec.error,
+                artifacts=artifacts,
+                created_at=rec.created_at,
+                started_at=rec.started_at,
+                finished_at=rec.finished_at,
+            )
+        except Exception as exc:  # pragma: no cover - defensive persistence guard
+            logger.debug("Job persistence skipped for %s: %s", rec.job_id, exc)
+
     async def submit(
         self,
         thread_id: str,
         coro_factory: Callable[[], Awaitable[dict[str, Any]]],
+        *,
+        file_path: str = "",
+        file_sha256: str | None = None,
+        rate_book_id: str = "IN-BASE-2026",
+        client_id: str = "default",
     ) -> tuple[JobRecord, asyncio.Future[JobRecord]]:
         await self.start()
         assert self._queue is not None
         loop = asyncio.get_running_loop()
         job_id = str(uuid.uuid4())[:12]
-        record = JobRecord(job_id=job_id, thread_id=thread_id, status="queued")
+        record = JobRecord(
+            job_id=job_id,
+            thread_id=thread_id,
+            status="queued",
+            file_path=file_path,
+            file_sha256=file_sha256,
+            rate_book_id=rate_book_id,
+            client_id=client_id,
+        )
         self.jobs[job_id] = record
         self.thread_to_job[thread_id] = job_id
+        self._persist_job(record)
         fut: asyncio.Future[JobRecord] = loop.create_future()
         await self._queue.put(_QueueItem(record=record, coro_factory=coro_factory, future=fut))
         return record, fut
@@ -209,6 +253,7 @@ class GPUGuard:
             rec = item.record
             rec.status = "running"
             rec.started_at = time.time()
+            self._persist_job(rec)
             try:
                 async with self.semaphore:
                     payload = await item.coro_factory()
@@ -225,6 +270,7 @@ class GPUGuard:
                 rec.error = f"{type(exc).__name__}: {exc}"
             finally:
                 rec.finished_at = time.time()
+                self._persist_job(rec)
                 flush_cuda_cache(stage=f"job_done:{rec.job_id}")
                 if not item.future.done():
                     item.future.set_result(rec)

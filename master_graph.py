@@ -24,8 +24,10 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
 from boq_agent import run_boq_estimator
+from export_xlsx import build_boq_workbook
 from gpu_guard import flush_cuda_cache, get_vram_snapshot
 from intake_chain import intake_chain
+from overlay_renderer import render_traceability_overlay
 from rates_db import DEFAULT_RATE_BOOK_ID, get_rate_book, list_rate_books
 from schemas import (
     BOQEstimate,
@@ -33,6 +35,14 @@ from schemas import (
     HumanDecision,
     IntakeRequest,
     RawCADInventory,
+)
+from state_store import (
+    add_layer_alias,
+    compute_cache_key,
+    compute_file_sha256,
+    get_alias_revision,
+    record_corrections,
+    store_cached_run,
 )
 from validator import (
     extract_failing_item_nos,
@@ -46,11 +56,13 @@ logger = logging.getLogger(__name__)
 
 
 def _create_checkpointer(checkpointer_type: str | None = None):
-    mode = (checkpointer_type or os.getenv("CHECKPOINTER_TYPE", "memory")).strip().lower()
+    mode = (checkpointer_type or os.getenv("CHECKPOINTER_TYPE", "sqlite")).strip().lower()
     if mode == "sqlite":
         db_path = Path(os.getenv("CHECKPOINTS_DB_PATH", "checkpoints.db"))
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         logger.info("Using SqliteSaver checkpointer at %s", db_path)
         return SqliteSaver(conn)
     logger.info("Using MemorySaver checkpointer")
@@ -61,6 +73,7 @@ def _run_intake_node(state: BOQWorkflowState) -> dict[str, Any]:
     req = IntakeRequest(
         file_path=state["file_path"],
         run_vision=bool(state.get("run_vision", True)),
+        client_id=state.get("client_id", "default"),
     )
     inv: RawCADInventory = intake_chain.invoke(req)
     vram = flush_cuda_cache(stage="post_intake_node")
@@ -138,6 +151,20 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
     max_retries = int(state.get("max_retries", int(os.getenv("MAX_RETRIES", "2"))))
     non_retryable = has_non_retryable_error(report)
     needs_hitl = (not report.passed) and (non_retryable or retry_count >= max_retries)
+    overlay_artifacts: dict[str, str] = dict(state.get("overlay_artifacts") or {})
+    if needs_hitl:
+        try:
+            out_dir = Path(os.getenv("OUTPUTS_DIR", "outputs"))
+            svg_path = render_traceability_overlay(
+                file_path=state.get("file_path", ""),
+                inventory=inv,
+                boq=boq,
+                out_dir=out_dir,
+                thread_id=state.get("thread_id", "boq-hitl"),
+            )
+            overlay_artifacts["svg"] = str(svg_path)
+        except Exception as exc:
+            logger.warning("HITL SVG overlay skipped: %s", exc)
     vram = get_vram_snapshot(stage="post_validator_node")
 
     return {
@@ -145,6 +172,7 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
         "validation_errors": errors,
         "repair_target_item_nos": repair_item_nos,
         "requires_human_approval": needs_hitl,
+        "overlay_artifacts": overlay_artifacts,
         "vram_peaks_mb": [vram],
         "execution_log": [
             f"validator_node: math={report.math_passed}, llm_audit={report.llm_audit_passed}, "
@@ -157,6 +185,9 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
     """Executed ONLY after graph resumes past interrupt_before=['human_approval']."""
     raw_decision = state.get("human_decision") or {"action": "approve", "reviewer": "auto"}
     decision = HumanDecision.model_validate(raw_decision)
+    client_id = state.get("client_id", "default")
+    thread_id = state.get("thread_id", "boq-run")
+
     updates: dict[str, Any] = {
         "human_decision": decision.model_dump(),
         "requires_human_approval": False,
@@ -164,7 +195,44 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
             f"human_approval: action={decision.action}, reviewer={decision.reviewer}, notes={decision.notes}"
         ],
     }
+
+    # Feature 003: Persist firm layer aliases atomically (bumping alias_revision).
+    if decision.layer_aliases:
+        for alias in decision.layer_aliases:
+            add_layer_alias(
+                layer_pattern=alias.layer_pattern,
+                category=alias.category,
+                subtype=alias.subtype,
+                default_rate_code=alias.default_rate_code,
+                reviewer=decision.reviewer,
+                notes=alias.notes or decision.notes,
+                client_id=alias.client_id or client_id,
+            )
+
     if decision.action == "override_items" and decision.override_boq is not None:
+        prev_items = {it["element_id"]: it for it in (state.get("boq_draft") or {}).get("items", [])}
+        corr_entries: list[dict[str, Any]] = []
+        for new_it in decision.override_boq.items:
+            old_it = prev_items.get(new_it.element_id)
+            if old_it is None or old_it.get("rate_code") != new_it.rate_code or old_it.get("unit") != new_it.unit:
+                corr_entries.append(
+                    {
+                        "element_id": new_it.element_id,
+                        "original_rate_code": old_it.get("rate_code") if old_it else None,
+                        "corrected_rate_code": new_it.rate_code,
+                        "original_unit": old_it.get("unit") if old_it else None,
+                        "corrected_unit": new_it.unit,
+                        "notes": decision.notes,
+                    }
+                )
+        if corr_entries:
+            record_corrections(
+                thread_id=thread_id,
+                entries=corr_entries,
+                reviewer=decision.reviewer,
+                notes=decision.notes,
+                client_id=client_id,
+            )
         updates["boq_draft"] = decision.override_boq.model_dump()
         updates["validation_errors"] = []
         updates["repair_target_item_nos"] = []
@@ -184,8 +252,18 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
     thread_id = state.get("thread_id", "boq-run")
 
     boq = BOQEstimate.model_validate(state["boq_draft"])
+    inv = RawCADInventory.model_validate(state["raw_inventory"]) if state.get("raw_inventory") else None
+    file_path = state.get("file_path", "")
+    file_sha = state.get("file_sha256") or ""
+    if not file_sha and file_path and Path(file_path).exists():
+        try:
+            file_sha = compute_file_sha256(file_path)
+        except OSError:
+            file_sha = ""
+
     json_path = out_dir / f"{thread_id}_boq.json"
     csv_path = out_dir / f"{thread_id}_boq.csv"
+    xlsx_path = out_dir / f"{thread_id}_boq.xlsx"
 
     json_payload = {
         "thread_id": thread_id,
@@ -196,6 +274,7 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         "wastage_enabled": boq.wastage_enabled,
         "assemblies_expanded": boq.assemblies_expanded,
         "partition_count": boq.partition_count,
+        "file_sha256": file_sha,
         "final_status": "approved",
         "boq": boq.model_dump(),
         "validation_report": state.get("validation_report"),
@@ -248,12 +327,71 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         )
         writer.writerow(["", "", "", "GRAND TOTAL", "", "", "", "", boq.grand_total, boq.currency])
 
+    # Feature 003: Formula-live 4-tab .xlsx deliverable + CPU .svg visual traceability overlay
+    build_boq_workbook(
+        boq=boq,
+        inventory=inv,
+        validation_report=state.get("validation_report"),
+        human_decision=state.get("human_decision"),
+        agent_todos=state.get("agent_todos"),
+        execution_log=state.get("execution_log"),
+        file_sha256=file_sha,
+        retry_count=int(state.get("retry_count", 0)),
+        out_path=xlsx_path,
+        thread_id=thread_id,
+    )
+    svg_path = render_traceability_overlay(
+        file_path=file_path,
+        inventory=inv,
+        boq=boq,
+        out_dir=out_dir,
+        thread_id=thread_id,
+    )
+
+    artifacts = {
+        "json": str(json_path),
+        "csv": str(csv_path),
+        "xlsx": str(xlsx_path),
+        "svg": str(svg_path),
+    }
+
+    # Cache ONLY approved runs keyed on file bytes + rate book version + flags + alias_revision.
+    if file_sha and not bool(state.get("force_math_fault_once", False)):
+        try:
+            book = get_rate_book(boq.rate_book_id)
+            if book is not None:
+                alias_rev = get_alias_revision()
+                cache_key = compute_cache_key(
+                    file_sha256=file_sha,
+                    rate_book_id=boq.rate_book_id,
+                    rate_book_version=book["version"],
+                    expand_assemblies=bool(state.get("expand_assemblies", False)),
+                    enable_wastage=bool(state.get("enable_wastage", False)),
+                    alias_revision=alias_rev,
+                    client_id=state.get("client_id", "default"),
+                )
+                store_cached_run(
+                    cache_key=cache_key,
+                    file_sha256=file_sha,
+                    rate_book_id=boq.rate_book_id,
+                    rate_book_version=book["version"],
+                    alias_revision=alias_rev,
+                    thread_id=thread_id,
+                    boq_json_path=str(json_path),
+                    artifacts=artifacts,
+                    client_id=state.get("client_id", "default"),
+                )
+        except Exception as exc:
+            logger.warning("Cache write skipped: %s", exc)
+
     return {
         "final_status": "approved",
-        "output_artifacts": {"json": str(json_path), "csv": str(csv_path)},
+        "file_sha256": file_sha,
+        "output_artifacts": artifacts,
+        "overlay_artifacts": {"svg": str(svg_path)},
         "execution_log": [
             f"finalize_node: approved grand_total={boq.grand_total:.2f} {boq.currency} "
-            f"(book={boq.rate_book_id}) -> {json_path.name}"
+            f"(book={boq.rate_book_id}) -> {json_path.name}, {xlsx_path.name}, {svg_path.name}"
         ],
     }
 
@@ -331,6 +469,27 @@ def build_master_graph(checkpointer_type: str | None = None):
 _MASTER_GRAPH = None
 
 
+def close_graph_checkpointer(graph: Any) -> None:
+    """Close underlying SQLite connection on a compiled graph's SqliteSaver, if any."""
+    if graph is None:
+        return
+    saver = getattr(graph, "checkpointer", None)
+    conn = getattr(saver, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception as exc:  # pragma: no cover - defensive shutdown
+            logger.debug("Failed to close checkpointer conn: %s", exc)
+
+
+def close_master_graph() -> None:
+    """Cleanly close the singleton master graph's SQLite checkpointer connection."""
+    global _MASTER_GRAPH
+    if _MASTER_GRAPH is not None:
+        close_graph_checkpointer(_MASTER_GRAPH)
+        _MASTER_GRAPH = None
+
+
 def get_master_graph():
     global _MASTER_GRAPH
     if _MASTER_GRAPH is None:
@@ -351,6 +510,8 @@ def run_boq_workflow(
     expand_assemblies: bool = False,
     enable_wastage: bool = False,
     partition_max_items: int = 12,
+    client_id: str = "default",
+    file_sha256: str = "",
 ) -> dict[str, Any]:
     """Synchronously execute master_graph and return state + next paused nodes."""
     if get_rate_book(rate_book_id) is None:
@@ -362,7 +523,10 @@ def run_boq_workflow(
     config = {"configurable": {"thread_id": tid}}
     initial_state: BOQWorkflowState = {
         "thread_id": tid,
+        "client_id": client_id,
         "file_path": file_path,
+        "file_sha256": file_sha256,
+        "cache_hit": False,
         "project_name": project_name,
         "currency": currency or os.getenv("DEFAULT_CURRENCY", "INR"),
         "run_vision": run_vision,
@@ -376,6 +540,7 @@ def run_boq_workflow(
         "repair_target_item_nos": [],
         "unresolved_elements": [],
         "catalog_miss_hints": {},
+        "overlay_artifacts": {},
         "retry_count": 0,
         "max_retries": int(os.getenv("MAX_RETRIES", "2")),
         "requires_human_approval": False,

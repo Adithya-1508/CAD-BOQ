@@ -39,6 +39,7 @@ from shapely.validation import make_valid
 
 from gpu_guard import build_chat_ollama, flush_cuda_cache, get_vram_snapshot
 from schemas import ExtractedElement, IntakeRequest, RawCADInventory, ScaleCandidate, ScheduleEntry
+from state_store import list_layer_aliases, match_layer_alias
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -499,10 +500,23 @@ def _parse_dxf_cpu(
     *,
     snap_tolerance_mm: float = DEFAULT_SNAP_TOLERANCE_MM,
     deduct_openings_from_walls: bool = False,
+    client_id: str = "default",
 ) -> dict[str, Any]:
     doc = ezdxf.readfile(str(path))
     insunits_code = int(doc.header.get("$INSUNITS", 6))
     header_units, header_scale = INSUNITS_MAP.get(insunits_code, ("m", 1.0))
+
+    # Feature 003: Firm layer aliases take STRICT precedence over built-in keyword rules.
+    try:
+        active_aliases = list_layer_aliases(client_id=client_id, active_only=True)
+    except Exception:
+        active_aliases = []
+    alias_notes: list[str] = []
+    seen_alias_warnings: set[str] = set()
+    block_alias_provenance: dict[tuple[str, str, str], str] = {}
+    wall_alias_provenance: dict[str, str] = {}
+    room_alias_provenance: list[str] = []
+    ceiling_alias_provenance: list[str] = []
 
     msp = doc.modelspace()
     units_name, scale, scale_verified, scale_source, scale_candidates, scale_warnings = (
@@ -524,18 +538,28 @@ def _parse_dxf_cpu(
         etype = ent.dxftype()
         layer = str(ent.dxf.layer)
         layer_u = layer.upper()
+        alias_hit = match_layer_alias(layer, active_aliases)
 
-        if etype == "LINE" and "WALL" in layer_u:
+        if etype == "LINE" and (alias_hit is not None and alias_hit["category"] == "wall" or (alias_hit is None and "WALL" in layer_u)):
             s, e = ent.dxf.start, ent.dxf.end
-            subtype = (
-                "drywall_partition_100mm"
-                if "DRY" in layer_u
-                else (
-                    "aac_block_150mm"
-                    if "BLK" in layer_u
-                    else ("external_brick_wall_230mm" if "EXT" in layer_u else "brick_wall_200mm")
+            if alias_hit is not None:
+                subtype = alias_hit["subtype"]
+                prov = f"alias:{alias_hit['layer_pattern']}"
+                wall_alias_provenance[subtype] = prov
+                wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> wall/{subtype} (pattern='{alias_hit['layer_pattern']}')"
+                if wmsg not in seen_alias_warnings:
+                    seen_alias_warnings.add(wmsg)
+                    alias_notes.append(wmsg)
+            else:
+                subtype = (
+                    "drywall_partition_100mm"
+                    if "DRY" in layer_u
+                    else (
+                        "aac_block_150mm"
+                        if "BLK" in layer_u
+                        else ("external_brick_wall_230mm" if "EXT" in layer_u else "brick_wall_200mm")
+                    )
                 )
-            )
             raw_wall_segments.append(
                 ((s.x * scale, s.y * scale), (e.x * scale, e.y * scale), subtype, layer)
             )
@@ -543,18 +567,57 @@ def _parse_dxf_cpu(
         elif etype == "LWPOLYLINE":
             pts = [(float(p[0]) * scale, float(p[1]) * scale) for p in ent.get_points("xy")]
             if ent.closed and len(pts) >= 3:
-                if "CEIL" in layer_u:
+                if alias_hit is not None:
+                    acat = alias_hit["category"]
+                    asub = alias_hit["subtype"]
+                    prov = f"alias:{alias_hit['layer_pattern']}"
+                    wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> {acat}/{asub} (pattern='{alias_hit['layer_pattern']}')"
+                    if wmsg not in seen_alias_warnings:
+                        seen_alias_warnings.add(wmsg)
+                        alias_notes.append(wmsg)
+                    if acat == "ceiling":
+                        ceiling_area += _polygon_area(pts)
+                        if prov not in ceiling_alias_provenance:
+                            ceiling_alias_provenance.append(prov)
+                    elif acat in {"room", "flooring"}:
+                        explicit_rooms.append((layer, pts))
+                        if prov not in room_alias_provenance:
+                            room_alias_provenance.append(prov)
+                    elif acat == "wall":
+                        wall_alias_provenance[asub] = prov
+                        for i in range(len(pts)):
+                            raw_wall_segments.append((pts[i], pts[(i + 1) % len(pts)], asub, layer))
+                elif "CEIL" in layer_u:
                     ceiling_area += _polygon_area(pts)
                 elif "ROOM" in layer_u or "FLR" in layer_u:
                     explicit_rooms.append((layer, pts))
-            elif "WALL" in layer_u and len(pts) >= 2:
-                subtype = "drywall_partition_100mm" if "DRY" in layer_u else "brick_wall_200mm"
+            elif (
+                (alias_hit is not None and alias_hit["category"] == "wall")
+                or (alias_hit is None and "WALL" in layer_u)
+            ) and len(pts) >= 2:
+                if alias_hit is not None:
+                    subtype = alias_hit["subtype"]
+                    wall_alias_provenance[subtype] = f"alias:{alias_hit['layer_pattern']}"
+                    wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> wall/{subtype} (pattern='{alias_hit['layer_pattern']}')"
+                    if wmsg not in seen_alias_warnings:
+                        seen_alias_warnings.add(wmsg)
+                        alias_notes.append(wmsg)
+                else:
+                    subtype = "drywall_partition_100mm" if "DRY" in layer_u else "brick_wall_200mm"
                 for i in range(len(pts) - 1):
                     raw_wall_segments.append((pts[i], pts[i + 1], subtype, layer))
 
         elif etype == "INSERT":
             bname = str(ent.dxf.name)
-            cat, sub = _infer_block_meta(bname, layer)
+            if alias_hit is not None:
+                cat, sub = alias_hit["category"], alias_hit["subtype"]
+                block_alias_provenance[(cat, sub, layer)] = f"alias:{alias_hit['layer_pattern']}"
+                wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> {cat}/{sub} (pattern='{alias_hit['layer_pattern']}')"
+                if wmsg not in seen_alias_warnings:
+                    seen_alias_warnings.add(wmsg)
+                    alias_notes.append(wmsg)
+            else:
+                cat, sub = _infer_block_meta(bname, layer)
             # Parse block ATTRIBs for schedule dimensions & subtype overrides.
             attrs: dict[str, str] = {}
             for att in getattr(ent, "attribs", []):
@@ -649,7 +712,7 @@ def _parse_dxf_cpu(
         if best_sub is not None:
             deduction_by_subtype[best_sub] = deduction_by_subtype.get(best_sub, 0.0) + area_m2
 
-    warnings: list[str] = list(scale_warnings) + geom_warnings
+    warnings: list[str] = list(scale_warnings) + geom_warnings + alias_notes
     if ignored_small_openings:
         warnings.append(
             f"IS 1200: ignored {ignored_small_openings} opening(s) < {IS1200_MIN_DEDUCTION_M2} m2 for deduction."
@@ -682,6 +745,7 @@ def _parse_dxf_cpu(
                     dimensions_note=(
                         f"L={length_m:.2f}m x H={DEFAULT_WALL_HEIGHT_M:.2f}m | "
                         f"gross={gross_area:.2f}m2, ded={raw_ded:.2f}m2, net={net_area:.2f}m2"
+                        + (f" | {wall_alias_provenance[subtype]}" if subtype in wall_alias_provenance else "")
                     ),
                     confidence=0.95,
                     source="dxf_vector",
@@ -702,7 +766,10 @@ def _parse_dxf_cpu(
                 layer=room_areas[0][0],
                 quantity=total_room,
                 unit="m2",
-                dimensions_note=f"{len(room_areas)} room polygons combined",
+                dimensions_note=(
+                    f"{len(room_areas)} room polygons combined"
+                    + (f" | {', '.join(room_alias_provenance)}" if room_alias_provenance else "")
+                ),
                 confidence=0.95,
                 source="dxf_vector",
                 gross_area_m2=total_room,
@@ -720,7 +787,10 @@ def _parse_dxf_cpu(
                 layer="A-CEILING",
                 quantity=clg_val,
                 unit="m2",
-                dimensions_note="Closed ceiling polyline",
+                dimensions_note=(
+                    "Closed ceiling polyline"
+                    + (f" | {', '.join(ceiling_alias_provenance)}" if ceiling_alias_provenance else "")
+                ),
                 confidence=0.93,
                 source="dxf_vector",
                 gross_area_m2=clg_val,
@@ -738,6 +808,8 @@ def _parse_dxf_cpu(
         dim_note = f"{count} block INSERT(s)"
         if w_m and h_m:
             dim_note += f" ({w_m:.2f}m x {h_m:.2f}m)"
+        if (cat, sub, layer) in block_alias_provenance:
+            dim_note += f" | {block_alias_provenance[(cat, sub, layer)]}"
         elements.append(
             ExtractedElement(
                 element_id=f"{pfx}-{cat_seq[cat]:03d}",
@@ -927,6 +999,7 @@ def parse_geometry_cpu(req: IntakeRequest | dict[str, Any]) -> dict[str, Any]:
             path,
             snap_tolerance_mm=parsed_req.snap_tolerance_mm,
             deduct_openings_from_walls=parsed_req.deduct_openings_from_walls,
+            client_id=parsed_req.client_id,
         )
     elif suffix == ".dwg":
         with tempfile.TemporaryDirectory(prefix="cad_dwg_") as tmp_dir:
@@ -935,6 +1008,7 @@ def parse_geometry_cpu(req: IntakeRequest | dict[str, Any]) -> dict[str, Any]:
                 converted_dxf,
                 snap_tolerance_mm=parsed_req.snap_tolerance_mm,
                 deduct_openings_from_walls=parsed_req.deduct_openings_from_walls,
+                client_id=parsed_req.client_id,
             )
             result["file_path"] = str(path)
             result["warnings"].append("Converted from .dwg via CPU pre-conversion CLI adapter.")
