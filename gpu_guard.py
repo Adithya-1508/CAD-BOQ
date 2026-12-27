@@ -1,0 +1,234 @@
+"""GPU memory guard, VRAM telemetry, ChatOllama factory, and single-worker asyncio.Queue.
+
+Ensures strict sequential GPU access across both FastAPI endpoints (/generate-boq,
+/resume-boq) and LangServe routes (/parse/*) on a 4GB VRAM NVIDIA GTX 1650.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import logging
+import os
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from dotenv import load_dotenv
+from langchain_ollama import ChatOllama
+
+load_dotenv()
+logger = logging.getLogger(__name__)
+
+
+def flush_cuda_cache(stage: str = "unspecified") -> dict[str, Any]:
+    """Release Python garbage and PyTorch CUDA allocator cache before calling Ollama."""
+    gc.collect()
+    torch_flushed = False
+    try:
+        # Avoid cold-importing PyTorch (~9s on Windows) when no GPU vision model ran.
+        if "torch" in sys.modules:
+            torch = sys.modules["torch"]
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
+                torch_flushed = True
+    except Exception as exc:  # pragma: no cover - optional runtime edge
+        logger.debug("CUDA flush skipped at %s: %s", stage, exc)
+
+    snap = get_vram_snapshot(stage=stage)
+    snap["torch_flushed"] = torch_flushed
+    return snap
+
+
+def get_vram_snapshot(stage: str = "check") -> dict[str, Any]:
+    """Query nvidia-smi for current GTX 1650 VRAM usage in MiB."""
+    warn_mb = int(os.getenv("MAX_VRAM_MB_WARN", "3584"))
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used,memory.free,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        )
+        line = proc.stdout.strip().splitlines()[0]
+        used_s, free_s, total_s, util_s = [part.strip() for part in line.split(",")[:4]]
+        used_mb = int(float(used_s))
+        free_mb = int(float(free_s))
+        total_mb = int(float(total_s))
+        util_pct = int(float(util_s))
+        if used_mb > warn_mb:
+            logger.warning(
+                "VRAM usage %d MiB exceeded safety threshold %d MiB at stage '%s'",
+                used_mb,
+                warn_mb,
+                stage,
+            )
+        return {
+            "stage": stage,
+            "timestamp": round(time.time(), 2),
+            "used_mb": used_mb,
+            "free_mb": free_mb,
+            "total_mb": total_mb,
+            "util_pct": util_pct,
+            "within_budget": used_mb <= warn_mb,
+        }
+    except Exception as exc:
+        return {
+            "stage": stage,
+            "timestamp": round(time.time(), 2),
+            "used_mb": None,
+            "free_mb": None,
+            "total_mb": None,
+            "util_pct": None,
+            "within_budget": None,
+            "error": str(exc),
+        }
+
+
+def build_chat_ollama(
+    *,
+    temperature: float = 0.0,
+    num_ctx: int | None = None,
+    num_batch: int | None = None,
+    model: str | None = None,
+) -> ChatOllama:
+    """Create a GTX 1650-safe ChatOllama instance pinned to a single model."""
+    return ChatOllama(
+        model=model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
+        base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+        temperature=temperature,
+        num_ctx=num_ctx if num_ctx is not None else int(os.getenv("OLLAMA_NUM_CTX", "4096")),
+        num_batch=(
+            num_batch if num_batch is not None else int(os.getenv("OLLAMA_NUM_BATCH", "256"))
+        ),
+        keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "5m"),
+    )
+
+
+@dataclass
+class JobRecord:
+    job_id: str
+    thread_id: str
+    status: str = "queued"  # queued | running | interrupted | completed | failed
+    created_at: float = field(default_factory=time.time)
+    started_at: float | None = None
+    finished_at: float | None = None
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    next_nodes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _QueueItem:
+    record: JobRecord
+    coro_factory: Callable[[], Awaitable[dict[str, Any]]]
+    future: asyncio.Future[JobRecord]
+
+
+class GPUGuard:
+    """Process-wide single-worker asyncio.Queue + Semaphore(1) protecting the GTX 1650."""
+
+    def __init__(self) -> None:
+        self._semaphore: asyncio.Semaphore | None = None
+        self._queue: asyncio.Queue[_QueueItem | None] | None = None
+        self._worker_task: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.jobs: dict[str, JobRecord] = {}
+        self.thread_to_job: dict[str, str] = {}
+
+    def _ensure_loop_primitives(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop or self._semaphore is None or self._queue is None:
+            self._loop = loop
+            self._semaphore = asyncio.Semaphore(1)
+            self._queue = asyncio.Queue()
+
+    @property
+    def semaphore(self) -> asyncio.Semaphore:
+        self._ensure_loop_primitives()
+        assert self._semaphore is not None
+        return self._semaphore
+
+    @property
+    def queue_depth(self) -> int:
+        if self._queue is None:
+            return 0
+        return self._queue.qsize()
+
+    async def start(self) -> None:
+        self._ensure_loop_primitives()
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self._worker_loop(), name="gpu-single-worker")
+            logger.info("GPUGuard single-worker asyncio.Queue started.")
+
+    async def stop(self) -> None:
+        if self._queue is not None and self._worker_task is not None and not self._worker_task.done():
+            await self._queue.put(None)
+            try:
+                await asyncio.wait_for(self._worker_task, timeout=10.0)
+            except asyncio.TimeoutError:
+                self._worker_task.cancel()
+        self._worker_task = None
+        logger.info("GPUGuard single-worker stopped.")
+
+    async def submit(
+        self,
+        thread_id: str,
+        coro_factory: Callable[[], Awaitable[dict[str, Any]]],
+    ) -> tuple[JobRecord, asyncio.Future[JobRecord]]:
+        await self.start()
+        assert self._queue is not None
+        loop = asyncio.get_running_loop()
+        job_id = str(uuid.uuid4())[:12]
+        record = JobRecord(job_id=job_id, thread_id=thread_id, status="queued")
+        self.jobs[job_id] = record
+        self.thread_to_job[thread_id] = job_id
+        fut: asyncio.Future[JobRecord] = loop.create_future()
+        await self._queue.put(_QueueItem(record=record, coro_factory=coro_factory, future=fut))
+        return record, fut
+
+    async def _worker_loop(self) -> None:
+        assert self._queue is not None
+        while True:
+            item = await self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                break
+
+            rec = item.record
+            rec.status = "running"
+            rec.started_at = time.time()
+            try:
+                async with self.semaphore:
+                    payload = await item.coro_factory()
+                rec.result = payload
+                next_nodes = list(payload.get("next", []))
+                rec.next_nodes = next_nodes
+                if next_nodes:
+                    rec.status = "interrupted"
+                else:
+                    rec.status = "completed"
+            except Exception as exc:
+                logger.exception("GPU job %s (thread %s) failed: %s", rec.job_id, rec.thread_id, exc)
+                rec.status = "failed"
+                rec.error = f"{type(exc).__name__}: {exc}"
+            finally:
+                rec.finished_at = time.time()
+                flush_cuda_cache(stage=f"job_done:{rec.job_id}")
+                if not item.future.done():
+                    item.future.set_result(rec)
+                self._queue.task_done()
+
+
+gpu_guard = GPUGuard()

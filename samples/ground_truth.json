@@ -1,0 +1,236 @@
+{
+  "case_01_studio.dxf": {
+    "file_path": "samples\\case_01_studio.dxf",
+    "description": "1-room studio apartment (DXF metric)",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 87000.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 26880.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 9500.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 7200.0
+      },
+      {
+        "category": "fixture",
+        "subtype": "wc_wall_hung",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "FIX-WC-STD",
+        "unit_rate": 14500.0,
+        "line_total": 14500.0
+      }
+    ],
+    "expected_subtotal": 145080.0,
+    "expected_grand_total": 179754.12
+  },
+  "case_02_2bhk.dxf": {
+    "file_path": "samples\\case_02_2bhk.dxf",
+    "description": "2BHK residential floor plan (DXF metric)",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 147.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 213150.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 80.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 89600.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 4.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 38000.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 4.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 28800.0
+      },
+      {
+        "category": "fixture",
+        "subtype": "wc_wall_hung",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "FIX-WC-STD",
+        "unit_rate": 14500.0,
+        "line_total": 14500.0
+      },
+      {
+        "category": "fixture",
+        "subtype": "wash_basin",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "FIX-BASIN",
+        "unit_rate": 6800.0,
+        "line_total": 6800.0
+      }
+    ],
+    "expected_subtotal": 390850.0,
+    "expected_grand_total": 484263.15
+  },
+  "case_03_office.dxf": {
+    "file_path": "samples\\case_03_office.dxf",
+    "description": "Small office suite with drywall & glass doors (DXF metric)",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 108.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 156600.0
+      },
+      {
+        "category": "wall",
+        "subtype": "drywall_partition_100mm",
+        "quantity": 18.0,
+        "unit": "m2",
+        "rate_code": "WALL-DRY-100",
+        "unit_rate": 980.0,
+        "line_total": 17640.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 72.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 80640.0
+      },
+      {
+        "category": "ceiling",
+        "subtype": "acoustic_grid_ceiling",
+        "quantity": 72.0,
+        "unit": "m2",
+        "rate_code": "CLG-GRID-600",
+        "unit_rate": 720.0,
+        "line_total": 51840.0
+      },
+      {
+        "category": "door",
+        "subtype": "glass_door_1200mm",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "DOOR-GLS-1200",
+        "unit_rate": 22000.0,
+        "line_total": 44000.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 3.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 21600.0
+      }
+    ],
+    "expected_subtotal": 372320.0,
+    "expected_grand_total": 461304.48
+  },
+  "case_04_scanned_plan.pdf": {
+    "file_path": "samples\\case_04_scanned_plan.pdf",
+    "description": "Rasterized retail kiosk plan (PDF OCR/vision path)",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 84.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 121800.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 40.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 44800.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 19000.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 7200.0
+      }
+    ],
+    "expected_subtotal": 192800.0,
+    "expected_grand_total": 238879.2
+  },
+  "case_05_corrupted_edge.pdf": {
+    "file_path": "samples\\case_05_corrupted_edge.pdf",
+    "description": "Unscaled/ambiguous draft PDF (HITL interrupt edge case)",
+    "currency": "INR",
+    "expected_elements": [],
+    "expected_subtotal": 0.0,
+    "expected_grand_total": 0.0,
+    "expects_hitl_interrupt": true
+  }
+}

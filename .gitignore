@@ -1,0 +1,29 @@
+# Environment & Secrets
+.env
+.env.local
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Runtime / generated artifacts
+.cache_renders/
+outputs/
+uploads/
+checkpoints.db
+checkpoints.db-wal
+checkpoints.db-shm
+*.pt
+*.onnx
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

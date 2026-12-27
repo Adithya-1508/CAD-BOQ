@@ -1,0 +1,357 @@
+"""LangGraph master StateGraph orchestrating intake, Deep Agent BOQ, validation, retries, and HITL.
+
+Checkpointer:
+  - Default: MemorySaver()
+  - Optional: SqliteSaver (checkpoints.db) when CHECKPOINTER_TYPE=sqlite in .env
+Interrupt:
+  - interrupt_before=["human_approval"]
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import os
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import Any, Literal
+
+from dotenv import load_dotenv
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+
+from boq_agent import run_boq_estimator
+from gpu_guard import flush_cuda_cache, get_vram_snapshot
+from intake_chain import intake_chain
+from schemas import (
+    BOQEstimate,
+    BOQWorkflowState,
+    HumanDecision,
+    IntakeRequest,
+    RawCADInventory,
+)
+from validator import format_validation_errors, validate_boq
+
+load_dotenv()
+logger = logging.getLogger(__name__)
+
+
+def _create_checkpointer(checkpointer_type: str | None = None):
+    mode = (checkpointer_type or os.getenv("CHECKPOINTER_TYPE", "memory")).strip().lower()
+    if mode == "sqlite":
+        db_path = Path(os.getenv("CHECKPOINTS_DB_PATH", "checkpoints.db"))
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        logger.info("Using SqliteSaver checkpointer at %s", db_path)
+        return SqliteSaver(conn)
+    logger.info("Using MemorySaver checkpointer")
+    return MemorySaver()
+
+
+def _run_intake_node(state: BOQWorkflowState) -> dict[str, Any]:
+    req = IntakeRequest(
+        file_path=state["file_path"],
+        run_vision=bool(state.get("run_vision", True)),
+    )
+    inv: RawCADInventory = intake_chain.invoke(req)
+    vram = flush_cuda_cache(stage="post_intake_node")
+    return {
+        "raw_inventory": inv.model_dump(),
+        "vram_peaks_mb": [vram],
+        "execution_log": [
+            f"intake_node: parsed {inv.drawing_type}, units={inv.units_detected}, elements={len(inv.elements)}"
+        ],
+    }
+
+
+def _run_boq_estimator_node(state: BOQWorkflowState) -> dict[str, Any]:
+    inv = RawCADInventory.model_validate(state["raw_inventory"])
+    prior_errors = state.get("validation_errors", [])
+    retry_count = int(state.get("retry_count", 0))
+    if prior_errors:
+        retry_count += 1
+
+    out = run_boq_estimator(
+        inv,
+        project_name=state.get("project_name", "CAD-to-BOQ Project"),
+        currency=state.get("currency", os.getenv("DEFAULT_CURRENCY", "INR")),
+        validation_errors=prior_errors,
+        retry_count=retry_count,
+        force_math_fault_once=bool(state.get("force_math_fault_once", False)),
+    )
+    vram = flush_cuda_cache(stage=f"post_boq_estimator_retry_{retry_count}")
+    return {
+        **out,
+        "retry_count": retry_count,
+        "vram_peaks_mb": [vram],
+        "execution_log": [
+            f"boq_estimator_node: mode={out['agent_mode']}, retry={retry_count}, "
+            f"items={len(out['boq_draft']['items'])}, todos={len(out['agent_todos'])}"
+        ],
+    }
+
+
+def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
+    inv = RawCADInventory.model_validate(state["raw_inventory"])
+    boq = BOQEstimate.model_validate(state["boq_draft"])
+    decision = state.get("human_decision") or {}
+    allow_override = decision.get("action") == "override_items"
+    skip_audit = bool(state.get("skip_llm_audit", False))
+
+    report = validate_boq(
+        inv,
+        boq,
+        run_llm_audit=not skip_audit,
+        allow_rate_override=allow_override,
+    )
+    errors = format_validation_errors(report)
+    retry_count = int(state.get("retry_count", 0))
+    max_retries = int(state.get("max_retries", int(os.getenv("MAX_RETRIES", "2"))))
+    non_retryable = any(
+        i.code == "SCALE_UNKNOWN_REVIEW" and i.severity == "error" for i in report.issues
+    )
+    needs_hitl = (not report.passed) and (non_retryable or retry_count >= max_retries)
+    vram = get_vram_snapshot(stage="post_validator_node")
+
+    return {
+        "validation_report": report.model_dump(),
+        "validation_errors": errors,
+        "requires_human_approval": needs_hitl,
+        "vram_peaks_mb": [vram],
+        "execution_log": [
+            f"validator_node: math={report.math_passed}, llm_audit={report.llm_audit_passed}, "
+            f"passed={report.passed}, errors={len(errors)}, hitl={needs_hitl}"
+        ],
+    }
+
+
+def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
+    """Executed ONLY after graph resumes past interrupt_before=['human_approval']."""
+    raw_decision = state.get("human_decision") or {"action": "approve", "reviewer": "auto"}
+    decision = HumanDecision.model_validate(raw_decision)
+    updates: dict[str, Any] = {
+        "human_decision": decision.model_dump(),
+        "requires_human_approval": False,
+        "execution_log": [
+            f"human_approval: action={decision.action}, reviewer={decision.reviewer}, notes={decision.notes}"
+        ],
+    }
+    if decision.action == "override_items" and decision.override_boq is not None:
+        updates["boq_draft"] = decision.override_boq.model_dump()
+        updates["validation_errors"] = []
+    elif decision.action == "reestimate":
+        updates["retry_count"] = 0
+        updates["validation_errors"] = []
+    elif decision.action == "reject":
+        updates["final_status"] = "rejected"
+    return updates
+
+
+def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
+    out_dir = Path(os.getenv("OUTPUTS_DIR", "outputs"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    thread_id = state.get("thread_id", "boq-run")
+
+    boq = BOQEstimate.model_validate(state["boq_draft"])
+    json_path = out_dir / f"{thread_id}_boq.json"
+    csv_path = out_dir / f"{thread_id}_boq.csv"
+
+    json_payload = {
+        "thread_id": thread_id,
+        "project_name": boq.project_name,
+        "currency": boq.currency,
+        "final_status": "approved",
+        "boq": boq.model_dump(),
+        "validation_report": state.get("validation_report"),
+        "human_decision": state.get("human_decision"),
+        "agent_todos": state.get("agent_todos", []),
+        "retry_count": int(state.get("retry_count", 0)),
+    }
+    json_path.write_text(json.dumps(json_payload, indent=2), encoding="utf-8")
+
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            [
+                "item_no",
+                "element_id",
+                "rate_code",
+                "description",
+                "category",
+                "unit",
+                "quantity",
+                "unit_rate",
+                "total_price",
+                "currency",
+            ]
+        )
+        for it in boq.items:
+            writer.writerow(
+                [
+                    it.item_no,
+                    it.element_id,
+                    it.rate_code,
+                    it.description,
+                    it.category,
+                    it.unit,
+                    it.quantity,
+                    it.unit_rate,
+                    it.total_price,
+                    boq.currency,
+                ]
+            )
+        writer.writerow(["", "", "", "SUBTOTAL", "", "", "", "", boq.subtotal, boq.currency])
+        writer.writerow(
+            ["", "", "", f"CONTINGENCY ({boq.contingency_pct}%)", "", "", "", "", boq.contingency_amount, boq.currency]
+        )
+        writer.writerow(["", "", "", f"GST/TAX ({boq.tax_pct}%)", "", "", "", "", boq.tax_amount, boq.currency])
+        writer.writerow(["", "", "", "GRAND TOTAL", "", "", "", "", boq.grand_total, boq.currency])
+
+    return {
+        "final_status": "approved",
+        "output_artifacts": {"json": str(json_path), "csv": str(csv_path)},
+        "execution_log": [
+            f"finalize_node: approved grand_total={boq.grand_total:.2f} {boq.currency} -> {json_path.name}"
+        ],
+    }
+
+
+def _route_after_validator(
+    state: BOQWorkflowState,
+) -> Literal["finalize_node", "boq_estimator_node", "human_approval"]:
+    report = state.get("validation_report") or {}
+    if report.get("passed", False):
+        return "finalize_node"
+    # Non-retryable ambiguity (e.g., missing drawing scale/units) escalates immediately to HITL.
+    if state.get("requires_human_approval", False):
+        return "human_approval"
+    retry_count = int(state.get("retry_count", 0))
+    max_retries = int(state.get("max_retries", int(os.getenv("MAX_RETRIES", "2"))))
+    if retry_count < max_retries:
+        return "boq_estimator_node"
+    return "human_approval"
+
+
+def _route_after_human(
+    state: BOQWorkflowState,
+) -> Literal["finalize_node", "validator_node", "boq_estimator_node", "__end__"]:
+    decision = state.get("human_decision") or {}
+    action = decision.get("action", "approve")
+    if action == "approve":
+        return "finalize_node"
+    if action == "override_items":
+        return "validator_node"
+    if action == "reestimate":
+        return "boq_estimator_node"
+    return END
+
+
+def build_master_graph(checkpointer_type: str | None = None):
+    """Build and compile the master LangGraph StateGraph with HITL interrupt."""
+    builder = StateGraph(BOQWorkflowState)
+    builder.add_node("intake_node", _run_intake_node)
+    builder.add_node("boq_estimator_node", _run_boq_estimator_node)
+    builder.add_node("validator_node", _run_validator_node)
+    builder.add_node("human_approval", _run_human_approval_node)
+    builder.add_node("finalize_node", _run_finalize_node)
+
+    builder.add_edge(START, "intake_node")
+    builder.add_edge("intake_node", "boq_estimator_node")
+    builder.add_edge("boq_estimator_node", "validator_node")
+    builder.add_conditional_edges(
+        "validator_node",
+        _route_after_validator,
+        {
+            "finalize_node": "finalize_node",
+            "boq_estimator_node": "boq_estimator_node",
+            "human_approval": "human_approval",
+        },
+    )
+    builder.add_conditional_edges(
+        "human_approval",
+        _route_after_human,
+        {
+            "finalize_node": "finalize_node",
+            "validator_node": "validator_node",
+            "boq_estimator_node": "boq_estimator_node",
+            END: END,
+        },
+    )
+    builder.add_edge("finalize_node", END)
+
+    checkpointer = _create_checkpointer(checkpointer_type)
+    return builder.compile(
+        checkpointer=checkpointer,
+        interrupt_before=["human_approval"],
+    )
+
+
+_MASTER_GRAPH = None
+
+
+def get_master_graph():
+    global _MASTER_GRAPH
+    if _MASTER_GRAPH is None:
+        _MASTER_GRAPH = build_master_graph()
+    return _MASTER_GRAPH
+
+
+def run_boq_workflow(
+    *,
+    file_path: str,
+    project_name: str = "CAD-to-BOQ Project",
+    currency: str | None = None,
+    thread_id: str | None = None,
+    run_vision: bool = True,
+    force_math_fault_once: bool = False,
+    skip_llm_audit: bool = False,
+) -> dict[str, Any]:
+    """Synchronously execute master_graph and return state + next paused nodes."""
+    graph = get_master_graph()
+    tid = thread_id or f"boq-{uuid.uuid4().hex[:10]}"
+    config = {"configurable": {"thread_id": tid}}
+    initial_state: BOQWorkflowState = {
+        "thread_id": tid,
+        "file_path": file_path,
+        "project_name": project_name,
+        "currency": currency or os.getenv("DEFAULT_CURRENCY", "INR"),
+        "run_vision": run_vision,
+        "force_math_fault_once": force_math_fault_once,
+        "skip_llm_audit": skip_llm_audit,
+        "retry_count": 0,
+        "max_retries": int(os.getenv("MAX_RETRIES", "2")),
+        "requires_human_approval": False,
+        "final_status": "pending",
+        "vram_peaks_mb": [],
+        "execution_log": [],
+    }
+    graph.invoke(initial_state, config=config)
+    snap = graph.get_state(config)
+    return {
+        "thread_id": tid,
+        "next": list(snap.next),
+        "state": dict(snap.values),
+    }
+
+
+def resume_boq_workflow(thread_id: str, decision: HumanDecision) -> dict[str, Any]:
+    """Resume an interrupted thread paused before human_approval."""
+    graph = get_master_graph()
+    config = {"configurable": {"thread_id": thread_id}}
+    snap = graph.get_state(config)
+    if not snap.values:
+        raise KeyError(f"Unknown thread_id: {thread_id}")
+    if "human_approval" not in snap.next:
+        raise ValueError(f"Thread '{thread_id}' is not paused at human_approval (next={snap.next}).")
+
+    graph.update_state(config, {"human_decision": decision.model_dump()})
+    graph.invoke(None, config=config)
+    final_snap = graph.get_state(config)
+    return {
+        "thread_id": thread_id,
+        "next": list(final_snap.next),
+        "state": dict(final_snap.values),
+    }

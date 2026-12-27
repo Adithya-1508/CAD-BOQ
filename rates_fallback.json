@@ -1,0 +1,227 @@
+[
+  {
+    "rate_code": "CLG-GRID-600",
+    "category": "ceiling",
+    "subtype": "acoustic_grid_ceiling",
+    "description": "600x600mm mineral fiber acoustic modular grid ceiling",
+    "unit": "m2",
+    "unit_rate": 720.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "CLG-GYP-12",
+    "category": "ceiling",
+    "subtype": "gypsum_false_ceiling",
+    "description": "12.5mm gypsum board false ceiling on GI channel grid",
+    "unit": "m2",
+    "unit_rate": 850.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "DOOR-FIRE-900",
+    "category": "door",
+    "subtype": "fire_door_900mm",
+    "description": "900x2100mm 2-hour fire-rated hollow metal door",
+    "unit": "nos",
+    "unit_rate": 16500.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "DOOR-FLS-900",
+    "category": "door",
+    "subtype": "flush_door_900mm",
+    "description": "900x2100mm solid-core flush door with frame and SS hardware",
+    "unit": "nos",
+    "unit_rate": 9500.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "DOOR-GLS-1200",
+    "category": "door",
+    "subtype": "glass_door_1200mm",
+    "description": "1200x2100mm 12mm toughened frameless glass office door",
+    "unit": "nos",
+    "unit_rate": 22000.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "DOOR-PNL-1000",
+    "category": "door",
+    "subtype": "teak_panel_door_1000mm",
+    "description": "1000x2100mm teak-paneled main entrance door with brass lockset",
+    "unit": "nos",
+    "unit_rate": 18500.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "FIX-BASIN",
+    "category": "fixture",
+    "subtype": "wash_basin",
+    "description": "Countertop ceramic wash basin with CP single-lever mixer",
+    "unit": "nos",
+    "unit_rate": 6800.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "FIX-LED-PNL",
+    "category": "fixture",
+    "subtype": "led_panel_18w",
+    "description": "18W recessed LED ceiling light panel",
+    "unit": "nos",
+    "unit_rate": 850.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "FIX-SINK-SS",
+    "category": "fixture",
+    "subtype": "kitchen_sink_ss",
+    "description": "SS 304 single-bowl kitchen sink with drainboard",
+    "unit": "nos",
+    "unit_rate": 5400.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "FIX-WC-STD",
+    "category": "fixture",
+    "subtype": "wc_wall_hung",
+    "description": "Wall-hung ceramic WC with concealed flushing cistern",
+    "unit": "nos",
+    "unit_rate": 14500.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "FLR-TILE-AREA",
+    "category": "flooring",
+    "subtype": "vitrified_tile_600mm",
+    "description": "600x600mm double-charged vitrified tile flooring",
+    "unit": "m2",
+    "unit_rate": 1180.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "FLR-WOOD-LAM",
+    "category": "flooring",
+    "subtype": "laminate_wood_flooring",
+    "description": "AC4 laminated wooden plank flooring with foam underlay",
+    "unit": "m2",
+    "unit_rate": 1650.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "OTHER-MISC",
+    "category": "other",
+    "subtype": "misc_civil_allowance",
+    "description": "Miscellaneous civil/edge-case allowance",
+    "unit": "ls",
+    "unit_rate": 5000.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "PNT-INT-EMUL",
+    "category": "other",
+    "subtype": "interior_emulsion_paint",
+    "description": "Interior acrylic emulsion paint (2 coats + wall putty + primer)",
+    "unit": "m2",
+    "unit_rate": 260.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "SKR-TILE-100",
+    "category": "other",
+    "subtype": "tile_skirting_100mm",
+    "description": "100mm high vitrified tile skirting flush with plaster",
+    "unit": "m",
+    "unit_rate": 220.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "FLR-TILE-600",
+    "category": "room",
+    "subtype": "vitrified_tile_flooring",
+    "description": "600x600mm vitrified tile flooring with adhesive bedding",
+    "unit": "m2",
+    "unit_rate": 1120.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "SLB-CONC-M25",
+    "category": "slab",
+    "subtype": "concrete_m25_volume",
+    "description": "M25 grade ready-mix concrete supply, pour, and vibration",
+    "unit": "m3",
+    "unit_rate": 8900.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "SLB-RCC-150",
+    "category": "slab",
+    "subtype": "rcc_slab_150mm",
+    "description": "150mm thick M25 RCC slab incl. shuttering and Fe500D steel",
+    "unit": "m2",
+    "unit_rate": 2850.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "WALL-BLK-150",
+    "category": "wall",
+    "subtype": "aac_block_150mm",
+    "description": "150mm AAC block internal partition wall with adhesive mortar",
+    "unit": "m2",
+    "unit_rate": 1150.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "WALL-BRK-200",
+    "category": "wall",
+    "subtype": "brick_wall_200mm",
+    "description": "200mm burnt clay brick masonry wall with CM 1:6 mortar",
+    "unit": "m2",
+    "unit_rate": 1450.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "WALL-DRY-100",
+    "category": "wall",
+    "subtype": "drywall_partition_100mm",
+    "description": "100mm GI-stud double-skinned gypsum drywall partition",
+    "unit": "m2",
+    "unit_rate": 980.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "WALL-EXT-230",
+    "category": "wall",
+    "subtype": "external_brick_wall_230mm",
+    "description": "230mm external brick masonry wall incl. plaster prep",
+    "unit": "m2",
+    "unit_rate": 1650.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "WIN-ALU-1200",
+    "category": "window",
+    "subtype": "aluminum_sliding_1200mm",
+    "description": "1200x1200mm powder-coated aluminum 2-track sliding window",
+    "unit": "nos",
+    "unit_rate": 7200.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "WIN-FIX-900",
+    "category": "window",
+    "subtype": "fixed_ventilator_900mm",
+    "description": "900x1200mm aluminum fixed glass ventilator window",
+    "unit": "nos",
+    "unit_rate": 4800.0,
+    "currency": "INR"
+  },
+  {
+    "rate_code": "WIN-UPVC-1500",
+    "category": "window",
+    "subtype": "upvc_dgu_1500mm",
+    "description": "1500x1200mm uPVC double-glazed casement window",
+    "unit": "nos",
+    "unit_rate": 11800.0,
+    "currency": "INR"
+  }
+]
