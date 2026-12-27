@@ -1,0 +1,62 @@
+# CAD-to-BOQ Master Evolution Roadmap (Spec Kit)
+
+**Constitution:** [constitution.md](../.specify/memory/constitution.md) (`v1.0.0`)  
+**Baseline:** Commit `c656c26` (`main`) — 5/5 CPU tests passing, `2139 MiB` peak VRAM on GTX 1650, `0.00%` error on `case_01_studio.dxf` (`179,754.12 INR`) and `case_02_2bhk.dxf` (`484,263.15 INR`).
+
+---
+
+## 1. Cross-Feature Dependency Graph
+
+```mermaid
+flowchart TD
+    BASE["Baseline main (c656c26)"] --> F001["001-context-scale-resilience (P0)"]
+    F001 --> F002["002-real-world-cad-fidelity (P1)"]
+    F001 --> F003["003-qs-deliverables-hitl (P2)"]
+    F002 --> F003
+    F001 --> F004["004-adversarial-evals-telemetry (P3)"]
+    F002 --> F004
+    F003 --> F004
+```
+
+### Shared-File Collision Matrix (Why Sequential Merge Order Matters)
+
+| Shared File / DB | `001` (P0) | `002` (P1) | `003` (P2) | `004` (P3) | Conflict Mitigation |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`schemas.py`** | ✅ Additions | ✅ Additions | ✅ Additions | — | Additive optional fields only (`total=False` on `BOQWorkflowState`); merge strictly `001 → 002 → 003` |
+| **`rates.db` / `rates_db.py`** | ✅ Migration `001_fts5_assemblies_ratebooks` | — | — | — | **Single owner (`001`)** — zero migration collisions |
+| **`boq_state.db` / `checkpoints.db`** | — | — | ✅ New isolated DB | — | **Single owner (`003`)** — separate files from `rates.db` prevent write-lock contention |
+| **`intake_chain.py`** | — | ✅ Core upgrade | ✅ Firm alias hook | — | `003` hooks cleanly into `002`'s finalized DXF parser layer lookup |
+| **`boq_agent.py`** | ✅ Core upgrade | — | — | — | **Single owner (`001`)** |
+| **`validator.py`** | ✅ Core upgrade | — | ✅ Read-only summary helper | — | Minimal touch in `003` after `001` settles |
+| **`master_graph.py`** | ✅ Diff retry + non-retryable `CATALOG_MISS_REVIEW` | — | ✅ `.xlsx` + overlay + cache + `corrections` + SQLite default | — | Merge `001` first; `003` extends `_run_finalize_node` and `_run_human_approval_node` |
+| **`server.py`** | ✅ `GET /rate-books` | ✅ `.dwg` upload + `HTTP 422` | ✅ `/artifacts/*`, `/corrections`, `/layer-aliases`, cache check | — | Rebase cleanly on each prior PR |
+| **`sample_generator.py` / `evals.py`** | — | — | — | ✅ Core upgrade | Runs last so `adv_01`–`adv_12` exercise **all** features (`001`–`003`) together |
+| **`requirements.txt`** | No changes | No changes *(shapely already locked)* | Add CPU `matplotlib` | No changes *(`pynvml` already locked)* | Zero upgrades to `torch`, `pydantic`, `langchain*`, `langgraph*`, `deepagents`, `langserve` |
+
+---
+
+## 2. Recommended Branch & PR Merge Order
+
+1. **`feat/001-context-scale-resilience`** → merge to `main` after passing Milestone M1 gate.
+2. **`feat/002-real-world-cad-fidelity`** (branched from post-`001` `main`) → merge after M2 gate.
+3. **`feat/003-qs-deliverables-hitl`** (branched from post-`002` `main`) → merge after M3 gate.
+4. **`feat/004-adversarial-evals-telemetry`** (branched from post-`003` `main`) → merge after M4 gate + full 17-case GPU benchmark.
+
+> **Why not run `002` and `003` in parallel?** Although `002` owns `intake_chain.py` geometry and `003` owns `export_xlsx.py`/`state_store.py`, both modify `schemas.py`, `server.py`, and `intake_chain.py` (firm aliases depend on `002`'s updated DXF loop), and `export_xlsx.py`'s **Assumptions & Deductions** tab consumes `002`'s `gross_area_m2` / `opening_deduction_m2` / `net_area_m2` fields. Sequential merging eliminates rework and schema drift.
+
+---
+
+## 3. Go / No-Go Release Criteria Per Milestone
+
+| Milestone | Unit Tests (Zero-GPU CPU) | Live Eval / Functional Gate (GTX 1650) | Peak VRAM Ceiling | Vector Cold-Start Check |
+| :--- | :--- | :--- | :--- | :--- |
+| **M1 (`001` — P0)** | 5/5 baseline + `test_rates_fts5.py` + `test_deterministic_costing.py` + `test_partition_and_diff_retry.py` pass | `0.00%` error on `case_01` & `case_02`; 120-element synthetic plan `100%` coverage; diff-only retry touches `≤ 2` of `40` items; zero LLM math; `CATALOG_MISS_REVIEW` escalates at `retry_count=0` | **`≤ 2200 MiB`** (`nvidia-smi` / `ollama ps`) | `"torch" not in sys.modules` on `.dxf` intake |
+| **M2 (`002` — P1)** | M1 tests + `test_cad_fidelity.py` pass | `.dwg` returns clean `HTTP 422` without converter (and converts when mocked); `3–5 mm` gap polygon area within `±0.5%`; `DIMENSION` scale mismatch auto-normalizes; conflicting scale triggers `SCALE_UNKNOWN_REVIEW`; tiled CPU OCR recovers `≥ 95%` labels with `0 MiB` OCR VRAM | **`≤ 2200 MiB`** | `"torch" not in sys.modules` on `.dxf` intake |
+| **M3 (`003` — P2)** | M2 tests + `test_state_store.py` + `test_deliverables_and_overlay.py` + `test_feedback_aliases.py` pass | 4-tab `.xlsx` contains `100%` live formulas matching Python totals (`±₹0.01`); SVG/PNG overlay renders `< 3s` CPU with `BOQ_ITEM_ID` badges; paused HITL thread survives server restart; cache hit returns `< 200 ms` with `0` Ollama calls; learned firm alias classifies next DXF run | **`≤ 2200 MiB`** | `"torch" not in sys.modules` on `.dxf` intake |
+| **M4 (`004` — P3)** | **`pytest -m "not gpu" -v`** passes **100%** in **`< 30s`** (incl. `test_adversarial_suite.py`, `test_evals_metrics.py`, `test_zero_gpu_guard.py`) | `python evals.py --offline --subset all --max-vram-mb 2200` exits `0`; baseline `0.00%` error; vector adversarial F1 `≥ 0.90`, rate-mapping accuracy `≥ 0.90`, first-pass validator pass rate `≥ 0.95`, `100%` HITL escalation recall on out-of-catalog/conflicting-scale cases *(pending clarification sign-off)* | **`≤ 2200 MiB`** (continuous `pynvml` 250ms sampling) | CI asserts `"torch" not in sys.modules` |
+
+---
+
+## 4. Open `[NEEDS CLARIFICATION]` Cross-Index
+
+Before running `/speckit.implement` on Feature `001`, resolve the 4 decisions tagged in `specs/001-context-scale-resilience/spec.md` (GST slabs, wastage defaults, BM25 cutoff, regional rate book seeds). Decisions for `002`–`004` can be confirmed immediately prior to each feature's branch creation.
