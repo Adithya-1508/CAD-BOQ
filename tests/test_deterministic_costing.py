@@ -350,3 +350,130 @@ def test_assembly_uses_net_area_for_plaster_and_paint() -> None:
     assert by_code["PLS-INT-12MM"].quantity == 33.34
     assert by_code["PNT-INT-EMUL"].quantity == 33.34
 
+
+def test_canonicalize_llm_elements_and_enum_shortlist_schema() -> None:
+    from unittest.mock import MagicMock, patch
+
+    import boq_agent
+    from intake_chain import _canonicalize_llm_elements
+
+    raw = [
+        ExtractedElement(element_id="WALL", category="wall", subtype="brick", quantity=84.0, unit="m2"),
+        ExtractedElement(element_id="ZONE A", category="flooring", subtype="area", quantity=20.0, unit="m2"),
+        ExtractedElement(element_id="ZONE B", category="flooring", subtype="area", quantity=20.0, unit="m2"),
+    ]
+    canon = _canonicalize_llm_elements(raw, default_source="ocr")
+    assert [e.element_id for e in canon] == ["W-001", "FLR-001", "FLR-002"]
+    assert all(e.source == "ocr" for e in canon)
+
+    shortlist = {
+        "W-001": [{"rate_code": "WALL-BRK-200", "unit": "m2"}],
+        "FLR-001": [{"rate_code": "FLR-TILE-AREA", "unit": "m2"}],
+        "FLR-002": [{"rate_code": "FLR-TILE-AREA", "unit": "m2"}],
+    }
+    txt = boq_agent._format_shortlist_lines(canon, shortlist)
+    assert '"WALL-BRK-200"' in txt
+    assert "WALL-BRK-200(m2)" not in txt
+
+    from langchain_core.runnables import RunnableLambda
+
+    captured: dict = {}
+    fake_llm = MagicMock()
+    fake_llm.with_structured_output.side_effect = lambda cls, method="json_schema": (
+        captured.update({"schema": cls.model_json_schema(), "method": method}) or RunnableLambda(lambda _x: None)
+    )
+    with patch.object(boq_agent, "build_chat_ollama", return_value=fake_llm):
+        boq_agent._synthesize_selections_json_schema(
+            partition_id="P-001",
+            elements=canon,
+            shortlist=shortlist,
+            shortlist_text=txt,
+            tool_notes="",
+            prior_errors=None,
+        )
+
+    assert captured["method"] == "json_schema"
+    sel_props = captured["schema"]["$defs"]["StrictBOQLineSelection"]["properties"]
+    assert set(sel_props["element_id"]["enum"]) == {"W-001", "FLR-001", "FLR-002"}
+    assert sel_props["rate_code"]["enum"] == ["WALL-BRK-200", "FLR-TILE-AREA", "UNRESOLVED"]
+
+    # Ranked shortlist order preserved (WALL-BRK-200 / WALL-DRY-100 stay ahead of WALL-BRK-115)
+    ranked_sl = {
+        "W-001": [
+            {"rate_code": "WALL-BRK-200", "unit": "m2"},
+            {"rate_code": "WALL-BRK-115", "unit": "m2"},
+        ],
+        "W-002": [
+            {"rate_code": "WALL-DRY-100", "unit": "m2"},
+            {"rate_code": "WALL-BLK-150", "unit": "m2"},
+            {"rate_code": "WALL-BRK-115", "unit": "m2"},
+        ],
+    }
+    w_els = [
+        ExtractedElement(element_id="W-001", category="wall", subtype="brick_wall_200mm", quantity=60.0, unit="m2"),
+        ExtractedElement(element_id="W-002", category="wall", subtype="drywall_partition_100mm", quantity=18.0, unit="m2"),
+    ]
+    captured2: dict = {}
+    fake_llm2 = MagicMock()
+    fake_llm2.with_structured_output.side_effect = lambda cls, method="json_schema": (
+        captured2.update({"schema": cls.model_json_schema()}) or RunnableLambda(lambda _x: None)
+    )
+    with patch.object(boq_agent, "build_chat_ollama", return_value=fake_llm2):
+        boq_agent._synthesize_selections_json_schema(
+            partition_id="P-001",
+            elements=w_els,
+            shortlist=ranked_sl,
+            shortlist_text=boq_agent._format_shortlist_lines(w_els, ranked_sl),
+            tool_notes="",
+            prior_errors=None,
+        )
+    assert captured2["schema"]["$defs"]["StrictBOQLineSelection"]["properties"]["rate_code"]["enum"] == [
+        "WALL-BRK-200",
+        "WALL-BRK-115",
+        "WALL-DRY-100",
+        "WALL-BLK-150",
+        "UNRESOLVED",
+    ]
+
+    # Verified DXF vector intake skips redundant LLM normalization (Article I)
+    import intake_chain
+
+    with patch.object(intake_chain, "build_chat_ollama", side_effect=AssertionError("Should skip LLM!")):
+        inv_out = intake_chain._normalize_inventory(
+            {
+                "file_path": "samples/case_01_studio.dxf",
+                "drawing_type": "dxf",
+                "units_detected": "m",
+                "scale_factor_to_m": 1.0,
+                "scale_verified": True,
+                "scale_source": "header",
+                "cpu_elements": [e.model_dump() for e in w_els],
+                "ocr_notes": [],
+                "warnings": [],
+            }
+        )
+    assert len(inv_out.elements) == 2
+
+    # Mixed PDF restricts OCR strictly to raster_page_indices
+    seen_ocr_targets: list[str] = []
+    with (
+        patch.object(intake_chain, "_run_yolo_sequential", return_value=[]),
+        patch.object(
+            intake_chain,
+            "_run_tiled_paddleocr_cpu",
+            side_effect=lambda imgs, tile_enabled=True: (seen_ocr_targets.extend(imgs) or []),
+        ),
+        patch.object(intake_chain, "flush_cuda_cache", return_value={}),
+    ):
+        intake_chain.run_sequential_vision_and_ocr(
+            {
+                "drawing_type": "pdf_vector",
+                "run_vision": True,
+                "rendered_images": ["p0_nonexistent.png", "p1_nonexistent.png", "p2_nonexistent.png"],
+                "raster_page_indices": [1],
+                "warnings": [],
+                "units_detected": "m",
+            }
+        )
+    assert seen_ocr_targets == ["p1_nonexistent.png"]
+

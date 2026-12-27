@@ -70,6 +70,7 @@ _UNIT_RATIO_TO_M: list[tuple[str, float]] = [
 ]
 
 _CACHED_CPU_OCR: Any = None
+_CACHED_CPU_OCR_ERROR: str | None = None
 
 
 class DWGConversionError(RuntimeError):
@@ -1027,8 +1028,9 @@ def parse_geometry_cpu(req: IntakeRequest | dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_yolo_sequential(image_paths: list[str]) -> list[str]:
-    """Optional YOLOv11n symbol detection with immediate teardown & CUDA cache flush."""
+    """Optional YOLOv11n symbol detection (defaults to CPU to protect 4GB VRAM alongside Ollama)."""
     enable_gpu = os.getenv("ENABLE_YOLO_GPU", "false").lower() == "true"
+    yolo_device = os.getenv("YOLO_DEVICE", "cpu").strip() or "cpu"
     model_path = os.getenv("YOLO_MODEL_PATH", "yolo11n.pt")
     if not enable_gpu or not image_paths:
         return []
@@ -1040,7 +1042,7 @@ def _run_yolo_sequential(image_paths: list[str]) -> list[str]:
 
         model = YOLO(model_path)
         for img in image_paths[:2]:
-            results = model.predict(source=img, imgsz=640, batch=1, verbose=False, device=0)
+            results = model.predict(source=img, imgsz=640, batch=1, verbose=False, device=yolo_device)
             for r in results:
                 names = r.names or {}
                 counts: dict[str, int] = {}
@@ -1059,18 +1061,86 @@ def _run_yolo_sequential(image_paths: list[str]) -> list[str]:
     return findings
 
 
+def _install_paddlex_compat_shims() -> None:
+    """Bridge PaddleOCR 3.1.1 / PaddleX 3.3.3 / LangChain 1.x mismatches without modifying pip deps."""
+    import importlib.util
+    import sys
+    import types
+
+    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+
+    # 1. PaddleX 3.3.3 eagerly imports removed langchain 0.x modules during package init.
+    if importlib.util.find_spec("langchain.docstore") is None:
+        from langchain_core.documents import Document
+
+        ds_pkg = types.ModuleType("langchain.docstore")
+        ds_pkg.__path__ = []
+        ds_doc = types.ModuleType("langchain.docstore.document")
+        ds_doc.Document = Document
+        ds_pkg.document = ds_doc
+        sys.modules.setdefault("langchain.docstore", ds_pkg)
+        sys.modules.setdefault("langchain.docstore.document", ds_doc)
+
+    if importlib.util.find_spec("langchain.text_splitter") is None:
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+        ts_mod = types.ModuleType("langchain.text_splitter")
+        ts_mod.RecursiveCharacterTextSplitter = RecursiveCharacterTextSplitter
+        sys.modules.setdefault("langchain.text_splitter", ts_mod)
+
+
+def _patch_paddlex_predictor_option() -> None:
+    """Allow PaddleOCR 3.1.1's positional model_name arg against PaddleX 3.3.3's kwarg-only __init__."""
+    import inspect
+
+    from paddlex.inference.utils.pp_option import PaddlePredictorOption
+
+    orig_init = PaddlePredictorOption.__init__
+    if getattr(orig_init, "_cad_boq_patched", False):
+        return
+    pos_params = [
+        p
+        for name, p in inspect.signature(orig_init).parameters.items()
+        if name != "self"
+        and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if not pos_params:
+        def _compat_init(self, _model_name=None, **kwargs):
+            return orig_init(self, **kwargs)
+
+        _compat_init._cad_boq_patched = True  # type: ignore[attr-defined]
+        PaddlePredictorOption.__init__ = _compat_init
+
+
 def _get_cpu_paddleocr():
-    """Return a cached CPU-only PaddleOCR instance (zero GPU VRAM)."""
-    global _CACHED_CPU_OCR
+    """Return a cached CPU-only PaddleOCR instance (zero GPU VRAM, fast mobile PP-OCRv4)."""
+    global _CACHED_CPU_OCR, _CACHED_CPU_OCR_ERROR
     if _CACHED_CPU_OCR is not None:
         return _CACHED_CPU_OCR
-    from paddleocr import PaddleOCR
+    if _CACHED_CPU_OCR_ERROR is not None:
+        raise RuntimeError(_CACHED_CPU_OCR_ERROR)
 
     try:
-        _CACHED_CPU_OCR = PaddleOCR(device="cpu", lang="en", use_textline_orientation=False)
-    except TypeError:
-        _CACHED_CPU_OCR = PaddleOCR(use_gpu=False, lang="en", show_log=False)
-    return _CACHED_CPU_OCR
+        _install_paddlex_compat_shims()
+        from paddleocr import PaddleOCR
+
+        _patch_paddlex_predictor_option()
+        try:
+            _CACHED_CPU_OCR = PaddleOCR(
+                device="cpu",
+                lang="en",
+                ocr_version=os.getenv("PADDLE_OCR_VERSION", "PP-OCRv4"),
+                enable_mkldnn=False,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+            )
+        except TypeError:
+            _CACHED_CPU_OCR = PaddleOCR(use_gpu=False, lang="en", show_log=False)
+        return _CACHED_CPU_OCR
+    except Exception as exc:
+        _CACHED_CPU_OCR_ERROR = f"{type(exc).__name__}: {exc}"
+        raise
 
 
 def _slice_image_tiles(
@@ -1231,8 +1301,18 @@ def run_sequential_vision_and_ocr(data: dict[str, Any]) -> dict[str, Any]:
 
     if data.get("run_vision") and images:
         yolo_notes = _run_yolo_sequential(images)
-        use_tiling = data.get("drawing_type") == "pdf_raster" or bool(data.get("raster_page_indices"))
-        ocr_lines = _run_tiled_paddleocr_cpu(images, tile_enabled=use_tiling)
+        raster_idxs = list(data.get("raster_page_indices") or [])
+        if data.get("drawing_type") == "pdf_raster":
+            ocr_targets = images
+            use_tiling = True
+        elif raster_idxs:
+            # On mixed PDFs, run CPU OCR strictly on raster pages so clean vector pages aren't duplicated/garbled.
+            ocr_targets = [images[i] for i in raster_idxs if 0 <= i < len(images)]
+            use_tiling = True
+        else:
+            ocr_targets = images
+            use_tiling = False
+        ocr_lines = _run_tiled_paddleocr_cpu(ocr_targets, tile_enabled=use_tiling)
 
     # Strict hardware gate: flush CUDA cache before ANY Ollama invocation.
     vram_before_ollama = flush_cuda_cache(stage="intake_before_ollama")
@@ -1276,7 +1356,8 @@ INTAKE_PROMPT = ChatPromptTemplate.from_messages(
             "1. Keep ALL pre-extracted cpu_elements verbatim (exact element_id, category, quantity, unit).\n"
             "2. If cpu_elements is empty, extract architectural elements explicitly stated in pdf_text/ocr_notes.\n"
             "3. Never fabricate quantities for unscaled/ambiguous sketches.\n"
-            "4. Preserve units_detected='unknown' whenever the drawing lacks scale/unit info.",
+            "4. Never emit elements for sheet titles, headers, or non-billable labels (e.g., 'SHEET 2', 'ANNEX').\n"
+            "5. Preserve units_detected='unknown' whenever the drawing lacks scale/unit info.",
         ),
         (
             "human",
@@ -1286,14 +1367,73 @@ INTAKE_PROMPT = ChatPromptTemplate.from_messages(
 )
 
 
+def _canonicalize_llm_elements(elements: list[ExtractedElement], *, default_source: str) -> list[ExtractedElement]:
+    """Normalize LLM-emitted element_ids (e.g., 'ZONE A' -> 'RM-001') and source tags for PDF/OCR."""
+    prefix_map = {
+        "wall": "W",
+        "room": "RM",
+        "flooring": "FLR",
+        "ceiling": "CLG",
+        "slab": "SLB",
+        "door": "D",
+        "window": "WIN",
+        "fixture": "FIX",
+        "other": "OTH",
+    }
+    canon_re = re.compile(r"^[A-Z]{1,4}-\d{3}$")
+    counts: dict[str, int] = {}
+    used: set[str] = set()
+    out: list[ExtractedElement] = []
+    for el in elements:
+        eid = el.element_id.strip().upper()
+        if not canon_re.match(eid) or eid in used:
+            pfx = prefix_map.get(el.category, "EL")
+            nxt = counts.get(pfx, 0) + 1
+            while f"{pfx}-{nxt:03d}" in used:
+                nxt += 1
+            counts[pfx] = nxt
+            eid = f"{pfx}-{nxt:03d}"
+        used.add(eid)
+        src = default_source if el.source == "dxf_vector" else el.source
+        out.append(el.model_copy(update={"element_id": eid, "source": src}))
+    return out
+
+
 def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
-    """Invoke qwen2.5:3b with structured output and preserve deterministic CPU ground truth."""
+    """Invoke qwen2.5:3b only for unstructured/PDF/raster/ambiguous drawings; preserve DXF ground truth."""
+    candidates = [ScaleCandidate.model_validate(c) for c in payload.get("candidate_scale_ratios", [])]
+    schedules = [ScheduleEntry.model_validate(s) for s in payload.get("schedule_entries", [])]
+    raw_cpu_els = payload.get("cpu_elements", [])
+
+    # Constitution Article I (Deterministic First, AI Second):
+    # Skip redundant LLM normalization on verified DXF vector inventories (or >20 elements)
+    # so qwen2.5:3b never mutates deterministic fields or overflows num_ctx=4096 (e.g., 122-element plans).
+    skip_llm_intake = (
+        payload.get("drawing_type") == "dxf"
+        and bool(raw_cpu_els)
+        and (payload.get("units_detected") != "unknown" or len(raw_cpu_els) > 20)
+    )
+    if skip_llm_intake:
+        return RawCADInventory(
+            file_path=payload["file_path"],
+            drawing_type=payload["drawing_type"],
+            units_detected=payload["units_detected"],
+            scale_factor_to_m=payload["scale_factor_to_m"],
+            elements=[ExtractedElement.model_validate(el) for el in raw_cpu_els],
+            ocr_notes=payload.get("ocr_notes", [])[:30],
+            warnings=payload.get("warnings", []),
+            scale_verified=bool(payload.get("scale_verified", False)),
+            scale_source=str(payload.get("scale_source", "header")),
+            candidate_scale_ratios=candidates,
+            schedule_entries=schedules,
+        )
+
     compact_payload = {
         "file_path": payload["file_path"],
         "drawing_type": payload["drawing_type"],
         "units_detected": payload["units_detected"],
         "scale_factor_to_m": payload["scale_factor_to_m"],
-        "cpu_elements": payload.get("cpu_elements", []),
+        "cpu_elements": raw_cpu_els,
         "dxf_texts": payload.get("dxf_texts", [])[:15],
         "pdf_text": payload.get("pdf_text", "")[:1200],
         "ocr_notes": payload.get("ocr_notes", [])[:25],
@@ -1310,9 +1450,6 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
     except Exception as exc:
         logger.warning("qwen2.5:3b intake structured output failed, using deterministic fallback: %s", exc)
         payload["warnings"].append(f"LLM intake structured output fallback used: {type(exc).__name__}")
-
-    candidates = [ScaleCandidate.model_validate(c) for c in payload.get("candidate_scale_ratios", [])]
-    schedules = [ScheduleEntry.model_validate(s) for s in payload.get("schedule_entries", [])]
 
     if inv is None:
         cpu_els = [ExtractedElement.model_validate(el) for el in payload.get("cpu_elements", [])]
@@ -1357,6 +1494,9 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
                 ExtractedElement.model_validate(el)
                 for el in _extract_elements_from_text_fallback(text_blob, source=src)
             ]
+        elif inv.elements:
+            src = "ocr" if payload.get("drawing_type") == "pdf_raster" else "pdf_vector"
+            inv.elements = _canonicalize_llm_elements(inv.elements, default_source=src)
         for w in payload.get("warnings", []):
             if w not in inv.warnings:
                 inv.warnings.append(w)

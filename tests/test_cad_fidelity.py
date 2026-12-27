@@ -258,3 +258,20 @@ def test_zero_torch_import_on_dxf_intake() -> None:
     assert "torch" not in sys.modules
     intake_chain.parse_geometry_cpu({"file_path": "samples/case_01_studio.dxf", "run_vision": False})
     assert "torch" not in sys.modules
+
+
+def test_paddlex_compat_shims_and_no_repeated_reinit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure legacy langchain shims register cleanly and init failures are memoized (no PDX reinit loop)."""
+    intake_chain._install_paddlex_compat_shims()
+    from langchain.docstore.document import Document  # type: ignore[import-not-found]
+    from langchain.text_splitter import RecursiveCharacterTextSplitter  # type: ignore[import-not-found]
+    from langchain_core.documents import Document as CoreDocument
+
+    assert Document is CoreDocument
+    assert RecursiveCharacterTextSplitter is not None
+    assert "torch" not in sys.modules
+
+    monkeypatch.setattr(intake_chain, "_CACHED_CPU_OCR", None)
+    monkeypatch.setattr(intake_chain, "_CACHED_CPU_OCR_ERROR", "SyntheticInitFailure: boom")
+    with pytest.raises(RuntimeError, match="SyntheticInitFailure"):
+        intake_chain._get_cpu_paddleocr()

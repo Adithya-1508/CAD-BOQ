@@ -23,9 +23,10 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field
@@ -357,9 +358,40 @@ def _load_examples(subset: str = "all") -> list[dict[str, Any]]:
     return examples
 
 
+@contextmanager
+def _temp_aliases_context(inputs: dict[str, Any], client_id: str) -> Iterator[None]:
+    """Load suggested firm layer aliases into an isolated temp boq_state.db for eval cases (e.g., adv_06)."""
+    aliases = inputs.get("suggested_aliases") or []
+    if not aliases:
+        yield
+        return
+    import state_store
+
+    old_state_env = os.environ.get("BOQ_STATE_DB_PATH")
+    tmp_ctx = tempfile.TemporaryDirectory()
+    try:
+        temp_db = Path(tmp_ctx.name) / "boq_state.db"
+        os.environ["BOQ_STATE_DB_PATH"] = str(temp_db)
+        state_store.init_state_store(temp_db)
+        for al in aliases:
+            state_store.add_layer_alias(
+                layer_pattern=al["layer_pattern"],
+                category=al["category"],
+                subtype=al["subtype"],
+                client_id=client_id,
+                db_path=temp_db,
+            )
+        yield
+    finally:
+        if old_state_env is None:
+            os.environ.pop("BOQ_STATE_DB_PATH", None)
+        else:
+            os.environ["BOQ_STATE_DB_PATH"] = old_state_env
+        tmp_ctx.cleanup()
+
+
 def _run_deterministic_case(inputs: dict[str, Any]) -> dict[str, Any]:
     """Zero-GPU / zero-Ollama deterministic evaluation path for CI & fast CPU verification."""
-    import state_store
     from boq_agent import compute_boq_from_selections
     from intake_chain import _parse_dxf_cpu, _parse_pdf_cpu
     from rates_db import DEFAULT_RATE_BOOK_ID, init_rates_db, prefetch_shortlist
@@ -370,24 +402,7 @@ def _run_deterministic_case(inputs: dict[str, Any]) -> dict[str, Any]:
     fp = Path(inputs["file_path"])
     client_id = "eval-det"
 
-    # Optionally apply suggested firm aliases in an isolated temp state store for adv_06.
-    old_state_env = os.environ.get("BOQ_STATE_DB_PATH")
-    tmp_ctx = None
-    try:
-        if inputs.get("suggested_aliases"):
-            tmp_ctx = tempfile.TemporaryDirectory()
-            temp_db = Path(tmp_ctx.name) / "boq_state.db"
-            os.environ["BOQ_STATE_DB_PATH"] = str(temp_db)
-            state_store.init_state_store(temp_db)
-            for al in inputs["suggested_aliases"]:
-                state_store.add_layer_alias(
-                    layer_pattern=al["layer_pattern"],
-                    category=al["category"],
-                    subtype=al["subtype"],
-                    client_id=client_id,
-                    db_path=temp_db,
-                )
-
+    with _temp_aliases_context(inputs, client_id):
         if fp.suffix.lower() == ".dxf":
             parsed = _parse_dxf_cpu(fp, client_id=client_id)
             inv = RawCADInventory(
@@ -413,13 +428,6 @@ def _run_deterministic_case(inputs: dict[str, Any]) -> dict[str, Any]:
                 ocr_notes=[parsed.get("pdf_text", "")[:500]] if parsed.get("pdf_text") else [],
                 warnings=parsed["warnings"],
             )
-    finally:
-        if old_state_env is None:
-            os.environ.pop("BOQ_STATE_DB_PATH", None)
-        else:
-            os.environ["BOQ_STATE_DB_PATH"] = old_state_env
-        if tmp_ctx is not None:
-            tmp_ctx.cleanup()
 
     shortlists = prefetch_shortlist(inv.elements, rate_book_id=DEFAULT_RATE_BOOK_ID)
     sels: list[BOQLineSelection] = []
@@ -473,12 +481,15 @@ def _run_deterministic_case(inputs: dict[str, Any]) -> dict[str, Any]:
 def _run_live_case(inputs: dict[str, Any], *, run_vision: bool = True) -> dict[str, Any]:
     from master_graph import run_boq_workflow
 
-    result = run_boq_workflow(
-        file_path=inputs["file_path"],
-        project_name=inputs.get("project_name", "Eval Case"),
-        thread_id=f"eval-{inputs['case_name'].replace('.', '-')}",
-        run_vision=run_vision,
-    )
+    client_id = "eval-live"
+    with _temp_aliases_context(inputs, client_id):
+        result = run_boq_workflow(
+            file_path=inputs["file_path"],
+            project_name=inputs.get("project_name", "Eval Case"),
+            thread_id=f"eval-{inputs['case_name'].replace('.', '-')}",
+            run_vision=run_vision,
+            client_id=client_id,
+        )
     state = result.get("state", {})
     return {
         "status": "interrupted" if result.get("next") else state.get("final_status", "unknown"),

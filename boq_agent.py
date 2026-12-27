@@ -23,7 +23,7 @@ import os
 import re
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any
+from typing import Any, Literal
 
 from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
@@ -31,6 +31,7 @@ from dotenv import load_dotenv
 from langchain.agents.middleware import TodoListMiddleware
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from gpu_guard import build_chat_ollama
 from rates_db import (
@@ -663,11 +664,12 @@ def _format_shortlist_lines(
     for el in elements:
         cands = shortlist.get(el.element_id, [])
         if cands:
-            cand_str = ", ".join(f"{c['rate_code']}({c['unit']})" for c in cands)
+            cand_str = ", ".join(f'"{c["rate_code"]}"' for c in cands)
         else:
-            cand_str = "NONE"
+            cand_str = "NONE (set rate_code=\"UNRESOLVED\", unresolved=true)"
         lines.append(
-            f"- {el.element_id} | {el.category}/{el.subtype} | qty={el.quantity} {el.unit} | candidates: [{cand_str}]"
+            f'- element_id="{el.element_id}" | category="{el.category}" | subtype="{el.subtype}" '
+            f'| quantity={el.quantity} | unit="{el.unit}" | allowed_rate_codes=[{cand_str}]'
         )
     return "\n".join(lines)
 
@@ -701,16 +703,24 @@ _SELECTION_FINALIZER_PROMPT = ChatPromptTemplate.from_messages(
         (
             "system",
             "Emit a strictly valid BOQSelectionDraft JSON matching the schema (ZERO arithmetic). "
-            "Map every listed element_id to the best compatible rate_code from its pre-fetched "
-            "candidates or tool results. If an element has NO compatible candidate (empty list), "
-            "set rate_code='UNRESOLVED' and unresolved=true. Never invent rate codes or use OTHER-MISC.",
+            "Rules:\n"
+            "1. Emit EXACTLY one selection per input row.\n"
+            "2. Copy `element_id`, `quantity` (> 0), and `unit` EXACTLY verbatim from each row. "
+            "NEVER put a rate_code inside `element_id` and NEVER rename or omit an element.\n"
+            "3. Copy `rate_code` as a bare string from `allowed_rate_codes` (NO unit parentheses). "
+            "Choose the FIRST matching code in `allowed_rate_codes` (ranked best-match first, where #1 is "
+            "an exact subtype match when available) unless tool results explicitly override it. "
+            "If `allowed_rate_codes` is NONE / empty, set `rate_code=\"UNRESOLVED\"` and `unresolved=true` "
+            "while keeping the row's verbatim `element_id`, `quantity`, and `unit`.\n"
+            "4. Never invent rate codes or substitute OTHER-MISC.",
         ),
         (
             "human",
-            "partition_id={partition_id}\nELEMENTS & CANDIDATES:\n{shortlist_text}\n"
+            "partition_id=\"{partition_id}\"\n"
+            "INPUT ROWS ({element_count} total):\n{shortlist_text}\n"
             "TOOL LOOKUPS:\n{tool_notes}\n"
             "{retry_note}"
-            "Return BOQSelectionDraft with ALL {element_count} elements.",
+            "Return BOQSelectionDraft with ALL {element_count} input rows.",
         ),
     ]
 )
@@ -720,17 +730,67 @@ def _synthesize_selections_json_schema(
     *,
     partition_id: str,
     elements: list[ExtractedElement],
+    shortlist: dict[str, list[dict[str, Any]]] | None = None,
     shortlist_text: str,
     tool_notes: str,
     prior_errors: list[str] | None,
 ) -> list[BOQLineSelection]:
-    """Constitution Article II grammar-constrained BOQSelectionDraft call on qwen2.5:3b."""
+    """Constitution Article II enum-constrained BOQSelectionDraft call on qwen2.5:3b.
+
+    Uses dynamic Pydantic Literal[...] enums so Ollama's GBNF grammar makes hallucinated
+    rate_codes (e.g., 'WOK-BRK-200') or renamed element_ids (e.g., 'WUL-WALL') impossible.
+    """
     retry_note = ""
     if prior_errors:
         retry_note = "REPAIR ERRORS:\n" + "\n".join(f"- {e}" for e in prior_errors[:8]) + "\n"
+
+    schema_cls: type[BaseModel] = BOQSelectionDraft
+    if elements and shortlist is not None:
+        el_ids = tuple(dict.fromkeys(el.element_id for el in elements))
+        # Preserve ranked shortlist order (do NOT sort alphabetically, or WALL-BRK-115 precedes WALL-BRK-200/WALL-DRY-100).
+        ordered_codes: list[str] = []
+        for el in elements:
+            for c in shortlist.get(el.element_id, []):
+                rc = c.get("rate_code")
+                if rc and str(rc) not in ordered_codes:
+                    ordered_codes.append(str(rc))
+        if "UNRESOLVED" not in ordered_codes:
+            ordered_codes.append("UNRESOLVED")
+        allowed_codes_list = ordered_codes
+        # Also allow any rate_code returned by tool lookups if present in text.
+        if tool_notes:
+            for tok in sorted(set(re.findall(r"\b[A-Z]{2,5}-[A-Z0-9-]{2,}\b", tool_notes))):
+                if tok not in allowed_codes_list:
+                    allowed_codes_list.append(tok)
+        allowed_codes = tuple(allowed_codes_list)
+
+        el_id_lit = Literal.__getitem__(el_ids) if len(el_ids) > 1 else Literal.__getitem__(el_ids[0])
+        rc_lit = Literal.__getitem__(allowed_codes) if len(allowed_codes) > 1 else Literal.__getitem__(allowed_codes[0])
+        units_tuple = tuple(dict.fromkeys(el.unit for el in elements))
+        units_lit = Literal.__getitem__(units_tuple) if len(units_tuple) > 1 else Literal.__getitem__(units_tuple[0])
+
+        strict_sel = create_model(
+            "StrictBOQLineSelection",
+            __config__=ConfigDict(extra="forbid"),
+            element_id=(el_id_lit, ...),
+            rate_code=(rc_lit, ...),
+            quantity=(float, Field(..., gt=0)),
+            unit=(units_lit, ...),
+            notes=(str, Field(default="")),
+            confidence=(float, Field(default=0.85, ge=0.0, le=1.0)),
+            unresolved=(bool, Field(default=False)),
+        )
+        schema_cls = create_model(
+            "StrictBOQSelectionDraft",
+            __config__=ConfigDict(extra="forbid"),
+            partition_id=(str, Field(default=partition_id)),
+            selections=(list[strict_sel], Field(default_factory=list)),  # type: ignore[valid-type]
+            assumptions=(list[str], Field(default_factory=list)),
+        )
+
     llm = build_chat_ollama(temperature=0.0)
     chain = _SELECTION_FINALIZER_PROMPT | llm.with_structured_output(
-        BOQSelectionDraft, method="json_schema"
+        schema_cls, method="json_schema"
     )
     res = chain.invoke(
         {
@@ -741,8 +801,8 @@ def _synthesize_selections_json_schema(
             "element_count": len(elements),
         }
     )
-    if isinstance(res, BOQSelectionDraft):
-        return res.selections
+    if res is not None and hasattr(res, "selections"):
+        return [BOQLineSelection.model_validate(s.model_dump()) for s in res.selections]
     return []
 
 
@@ -860,6 +920,7 @@ def _invoke_deep_agent_for_selections(
             synthesized = _synthesize_selections_json_schema(
                 partition_id=partition_id,
                 elements=elements,
+                shortlist=shortlist,
                 shortlist_text=shortlist_text,
                 tool_notes="\n".join(tool_notes_list),
                 prior_errors=prior_errors,
