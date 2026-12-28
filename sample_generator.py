@@ -709,6 +709,115 @@ def _generate_adv_12_large_120_elements(out_path: Path) -> dict:
     }
 
 
+def _generate_adv_13_nested_blocks(out_path: Path) -> dict:
+    """Composite apartment unit block containing nested doors, windows, and fixtures (2x incl. 90 deg rotation)."""
+    doc = _new_metric_dxf()
+    if "APT_SUITE_BLK" not in doc.blocks:
+        suite = doc.blocks.new(name="APT_SUITE_BLK")
+        suite.add_blockref("DOOR-FLS-900", (1.0, 0.0), dxfattribs={"layer": "A-DOOR"})
+        suite.add_blockref("WIN-ALU-1200", (2.0, 4.0), dxfattribs={"layer": "A-WINDOW"})
+        suite.add_blockref("FIX-WC-STD", (0.5, 3.0), dxfattribs={"layer": "A-FIXTURE"})
+        suite.add_blockref("FIX-BASIN", (1.5, 3.0), dxfattribs={"layer": "A-FIXTURE"})
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (12, 0), (12, 4), (0, 4)], close=True, dxfattribs={"layer": "A-ROOM"})
+    for p1, p2 in [((0, 0), (12, 0)), ((12, 0), (12, 4)), ((12, 4), (0, 4)), ((0, 4), (0, 0))]:
+        msp.add_line(p1, p2, dxfattribs={"layer": "A-WALL-BRK"})
+    msp.add_blockref("APT_SUITE_BLK", (0.0, 0.0), dxfattribs={"layer": "A-UNIT"})
+    msp.add_blockref("APT_SUITE_BLK", (10.0, 0.0), dxfattribs={"layer": "A-UNIT", "rotation": 90.0})
+    doc.saveas(out_path)
+    return {
+        **_ref_total(
+            [
+                ("wall", "brick_wall_200mm", 32.0 * WALL_HEIGHT_M, "m2"),
+                ("room", "vitrified_tile_flooring", 48.0, "m2"),
+                ("door", "flush_door_900mm", 2.0, "nos"),
+                ("window", "aluminum_sliding_1200mm", 2.0, "nos"),
+                ("fixture", "wc_wall_hung", 2.0, "nos"),
+                ("fixture", "wash_basin", 2.0, "nos"),
+            ]
+        ),
+        "suite": "adversarial",
+        "modality": "vector",
+        "tags": ["nested_blocks", "rotation"],
+        "expects_hitl_interrupt": False,
+        "expected_hitl_codes": [],
+        "expected_max_retries": 2,
+    }
+
+
+def _generate_adv_14_hatched_rooms(out_path: Path) -> dict:
+    """HATCH-only room boundaries (30 m2 with 1 m2 column island = 29 m2, plus 12 m2 => 41 m2); zero A-ROOM polylines."""
+    doc = _new_metric_dxf()
+    msp = doc.modelspace()
+    # Non-enclosing wall lines (no closed wall ring, so HATCH fallback handles room area cleanly).
+    msp.add_line((0, 0), (6, 0), dxfattribs={"layer": "A-WALL-BRK"})
+    msp.add_line((6, 0), (6, 5), dxfattribs={"layer": "A-WALL-BRK"})
+    msp.add_line((7, 0), (11, 0), dxfattribs={"layer": "A-WALL-BRK"})
+
+    h1 = msp.add_hatch(color=5, dxfattribs={"layer": "A-ROOM"})
+    h1.paths.add_polyline_path([(0, 0), (6, 0), (6, 5), (0, 5)], is_closed=True)
+    h1.paths.add_polyline_path([(2, 2), (3, 2), (3, 3), (2, 3)], is_closed=True)
+
+    h2 = msp.add_hatch(color=5, dxfattribs={"layer": "A-ROOM"})
+    h2.paths.add_polyline_path([(7, 0), (11, 0), (11, 3), (7, 3)], is_closed=True)
+
+    doc.saveas(out_path)
+    return {
+        **_ref_total(
+            [
+                ("wall", "brick_wall_200mm", 15.0 * WALL_HEIGHT_M, "m2"),
+                ("room", "vitrified_tile_flooring", 41.0, "m2"),
+            ]
+        ),
+        "suite": "adversarial",
+        "modality": "vector",
+        "tags": ["hatch_fallback", "island_hole"],
+        "expects_hitl_interrupt": False,
+        "expected_hitl_codes": [],
+        "expected_max_retries": 2,
+    }
+
+
+def _generate_adv_15_xref_paperspace(out_path: Path) -> dict:
+    """Valid MODELSPACE studio + unresolved XREF block + PAPERSPACE fake duplicate geometry (must be ignored)."""
+    doc = _new_metric_dxf()
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (6, 0), (6, 4), (0, 4)], close=True, dxfattribs={"layer": "A-ROOM"})
+    for p1, p2 in [((0, 0), (6, 0)), ((6, 0), (6, 4)), ((6, 4), (0, 4)), ((0, 4), (0, 0))]:
+        msp.add_line(p1, p2, dxfattribs={"layer": "A-WALL-BRK"})
+    msp.add_blockref("DOOR-FLS-900", (2.0, 0.0), dxfattribs={"layer": "A-DOOR"})
+
+    # Add unresolved external reference block record (DXF group 70 bit 4 = XREF on BLOCK entity).
+    xref_blk = doc.blocks.new(name="EXT_GRID_XREF")
+    xref_blk.block.dxf.flags = int(xref_blk.block.dxf.flags or 0) | 4
+    xref_blk.block.dxf.xref_path = "missing_refs/site_grid.dwg"
+
+    # Add PAPERSPACE layout with fake title-block walls & doors that MUST be excluded from BOQ.
+    psp = doc.paperspace()
+    psp.add_line((0, 0), (100, 0), dxfattribs={"layer": "A-WALL-BRK"})
+    psp.add_line((0, 0), (0, 70), dxfattribs={"layer": "A-WALL-BRK"})
+    psp.add_blockref("DOOR-FLS-900", (10.0, 10.0), dxfattribs={"layer": "A-DOOR"})
+    psp.add_blockref("DOOR-FLS-900", (20.0, 10.0), dxfattribs={"layer": "A-DOOR"})
+    psp.add_text("TITLE BLOCK: SHEET A-101", dxfattribs={"layer": "A-TEXT"})
+
+    doc.saveas(out_path)
+    return {
+        **_ref_total(
+            [
+                ("wall", "brick_wall_200mm", 20.0 * WALL_HEIGHT_M, "m2"),
+                ("room", "vitrified_tile_flooring", 24.0, "m2"),
+                ("door", "flush_door_900mm", 1.0, "nos"),
+            ]
+        ),
+        "suite": "adversarial",
+        "modality": "vector",
+        "tags": ["xref_warning", "paperspace_filter"],
+        "expects_hitl_interrupt": False,
+        "expected_hitl_codes": [],
+        "expected_max_retries": 2,
+    }
+
+
 def generate_all_samples(
     out_dir: Path = SAMPLES_DIR,
     *,
@@ -761,6 +870,9 @@ def generate_all_samples(
             ("adv_10_dense_raster_labels.pdf", "High-density small-font scanned PDF (tiled OCR)", _generate_adv_10_dense_raster_labels_pdf),
             ("adv_11_out_of_catalog_specialty.dxf", "Out-of-catalog DXF FIX-CHILLER-50TR -> CATALOG_MISS_REVIEW", _generate_adv_11_out_of_catalog_specialty),
             ("adv_12_large_120_elements.dxf", "122-element commercial plan exercising partitioning", _generate_adv_12_large_120_elements),
+            ("adv_13_nested_blocks.dxf", "Nested composite INSERT blocks with rotation", _generate_adv_13_nested_blocks),
+            ("adv_14_hatched_rooms.dxf", "HATCH-only room boundaries with column island hole", _generate_adv_14_hatched_rooms),
+            ("adv_15_xref_paperspace.dxf", "Unresolved XREF warning + ignored PAPERSPACE title block", _generate_adv_15_xref_paperspace),
         ]
         for fname, desc, fn in adv_specs:
             fp = out_dir / fname

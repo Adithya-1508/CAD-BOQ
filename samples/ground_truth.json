@@ -882,5 +882,158 @@
     "expects_hitl_interrupt": false,
     "expected_hitl_codes": [],
     "expected_max_retries": 2
+  },
+  "adv_13_nested_blocks.dxf": {
+    "file_path": "samples\\adv_13_nested_blocks.dxf",
+    "description": "Nested composite INSERT blocks with rotation",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 96.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 139200.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 48.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 53760.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 19000.0
+      },
+      {
+        "category": "window",
+        "subtype": "aluminum_sliding_1200mm",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "WIN-ALU-1200",
+        "unit_rate": 7200.0,
+        "line_total": 14400.0
+      },
+      {
+        "category": "fixture",
+        "subtype": "wc_wall_hung",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "FIX-WC-STD",
+        "unit_rate": 14500.0,
+        "line_total": 29000.0
+      },
+      {
+        "category": "fixture",
+        "subtype": "wash_basin",
+        "quantity": 2.0,
+        "unit": "nos",
+        "rate_code": "FIX-BASIN",
+        "unit_rate": 6800.0,
+        "line_total": 13600.0
+      }
+    ],
+    "expected_subtotal": 268960.0,
+    "expected_grand_total": 333241.44,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "nested_blocks",
+      "rotation"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_14_hatched_rooms.dxf": {
+    "file_path": "samples\\adv_14_hatched_rooms.dxf",
+    "description": "HATCH-only room boundaries with column island hole",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 45.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 65250.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 41.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 45920.0
+      }
+    ],
+    "expected_subtotal": 111170.0,
+    "expected_grand_total": 137739.63,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "hatch_fallback",
+      "island_hole"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
+  },
+  "adv_15_xref_paperspace.dxf": {
+    "file_path": "samples\\adv_15_xref_paperspace.dxf",
+    "description": "Unresolved XREF warning + ignored PAPERSPACE title block",
+    "currency": "INR",
+    "expected_elements": [
+      {
+        "category": "wall",
+        "subtype": "brick_wall_200mm",
+        "quantity": 60.0,
+        "unit": "m2",
+        "rate_code": "WALL-BRK-200",
+        "unit_rate": 1450.0,
+        "line_total": 87000.0
+      },
+      {
+        "category": "room",
+        "subtype": "vitrified_tile_flooring",
+        "quantity": 24.0,
+        "unit": "m2",
+        "rate_code": "FLR-TILE-600",
+        "unit_rate": 1120.0,
+        "line_total": 26880.0
+      },
+      {
+        "category": "door",
+        "subtype": "flush_door_900mm",
+        "quantity": 1.0,
+        "unit": "nos",
+        "rate_code": "DOOR-FLS-900",
+        "unit_rate": 9500.0,
+        "line_total": 9500.0
+      }
+    ],
+    "expected_subtotal": 123380.0,
+    "expected_grand_total": 152867.82,
+    "suite": "adversarial",
+    "modality": "vector",
+    "tags": [
+      "xref_warning",
+      "paperspace_filter"
+    ],
+    "expects_hitl_interrupt": false,
+    "expected_hitl_codes": [],
+    "expected_max_retries": 2
   }
 }

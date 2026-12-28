@@ -87,6 +87,41 @@ def test_peak_vram_sampler_and_cpu_only_fallback() -> None:
     assert cpu_sampler.steady_mb is None
     assert cpu_sampler.peak_mb is None
 
+    # Dual (device_mb, compute_mb) telemetry separates desktop spikes from compute VRAM
+    from evals import build_summary_report
+
+    pair_readings = iter([(2200, 1980), (4088, 2002), (2400, 1995)])
+    with PeakVRAMSampler(interval_sec=0.05, sampler_fn=lambda: next(pair_readings, (2300, 1995))) as dual:
+        time.sleep(0.14)
+    assert dual.device_peak_mb == 4088
+    assert dual.compute_peak_mb == 2002
+    rep = build_summary_report(
+        case_reports=[
+            EvalCaseReport(
+                case_name="case_01.dxf",
+                suite="baseline",
+                modality="vector",
+                status="approved",
+                retry_count=0,
+                first_pass_validator_ok=True,
+                latency_sec=0.2,
+                vram_peak_mb=dual.device_peak_mb,
+                device_peak_mb=dual.device_peak_mb,
+                compute_peak_mb=dual.compute_peak_mb,
+                vram_budget_ok=True,
+                scores={"line_item_f1": 1.0, "rate_mapping_accuracy": 1.0},
+            )
+        ],
+        ref_by_name={"case_01.dxf": {"expects_hitl_interrupt": False}},
+        subset="baseline",
+        mode="offline_live_llm",
+        steady_vram_mb_limit=2200,
+        max_vram_mb=2300,
+    )
+    assert rep.overall_device_peak_mb == 4088
+    assert rep.overall_compute_peak_mb == 2002
+    assert rep.go_no_go_checks["vram_within_budget"] is True
+
 
 def test_go_no_go_flags_vram_breach() -> None:
     ref = {

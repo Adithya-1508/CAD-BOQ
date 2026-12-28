@@ -27,16 +27,19 @@ from typing import Any, Literal
 
 from deepagents import create_deep_agent
 from deepagents.backends import StateBackend
+from deepagents.middleware import FilesystemMiddleware
 from dotenv import load_dotenv
 from langchain.agents.middleware import TodoListMiddleware
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain.agents.middleware.types import AgentMiddleware
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from gpu_guard import build_chat_ollama
 from rates_db import (
     DEFAULT_RATE_BOOK_ID,
-    RATE_TOOLS,
+    batch_search_rate_catalog,
     find_assembly_for_element,
     find_best_rate,
     find_exact_rate,
@@ -44,6 +47,7 @@ from rates_db import (
     get_catalog_hints,
     get_rate_book,
     get_rate_by_code,
+    lookup_rate_assembly,
     prefetch_shortlist,
 )
 from schemas import (
@@ -71,19 +75,41 @@ _TRADE_ORDER: dict[str, int] = {
     "other": 8,
 }
 
-BOQ_ESTIMATOR_PROMPT = """You are a fast, exact Quantity Surveyor BOQ Mapping Agent.
-Every element ALREADY includes a pre-fetched FTS5 top-3 candidate shortlist in the prompt.
-STRICT LOW-STEP RULES:
-1. Call `write_todos` ONCE with a short 2-step plan (`Map shortlist -> Emit JSON`). Do NOT call `write_todos` again or do per-item updates.
-2. Do NOT call `read_file` or `write_file` — the batch and shortlist are already in the prompt.
-3. Do NOT call per-item search tools when candidates are already listed. Call `batch_search_rate_catalog` AT MOST ONCE only if an element has `candidates: []` or an ambiguous match.
-4. NEVER compute prices, totals, GST, wastage, or subtotals. Pure Python calculates ALL arithmetic.
-5. For every element, reply DIRECTLY with ONE fenced JSON object matching BOQSelectionDraft:
-```json
-{"partition_id": "P-001", "selections": [{"element_id": "W-001", "rate_code": "WALL-BRK-200", "quantity": 60.0, "unit": "m2", "notes": "from shortlist", "confidence": 0.95, "unresolved": false}], "assumptions": []}
-```
-6. Allowed keys inside each selection item: ONLY `element_id`, `rate_code`, `quantity`, `unit`, `notes`, `confidence`, `unresolved`.
-7. If an element has `candidates: []` and `batch_search_rate_catalog` finds no compatible rate, set `"rate_code": "UNRESOLVED"` and `"unresolved": true`. NEVER invent a rate code or substitute `OTHER-MISC`."""
+BOQ_ESTIMATOR_PROMPT = """You are a fast Quantity Surveyor Planning & Lookup Agent (zero arithmetic, NO JSON output).
+Each row already includes its pre-fetched FTS5 `best_match` and top-3 `allowed_rate_codes`.
+1. Call `write_todos` ONCE with a 2-step plan (`Verify shortlist -> READY for Phase B`). Never update todos again.
+2. Call `batch_search_rate_catalog` (at most once) ONLY if a row has `NONE` candidates, or `lookup_rate_assembly` if needed.
+3. Reply with ONLY the single word `READY`. Do NOT emit JSON, markdown tables, or element lists."""
+
+# Minimal Phase A tool subset keeping outbound prompt strictly < 2048 tokens on qwen2.5:3b (num_ctx=4096).
+PHASE_A_RATE_TOOLS = [batch_search_rate_catalog, lookup_rate_assembly]
+PHASE_A_ALLOWED_TOOL_NAMES = frozenset({"write_todos", "batch_search_rate_catalog", "lookup_rate_assembly"})
+PHASE_A_TODO_SYSTEM_PROMPT = "Call write_todos ONCE with a 2-step plan before emitting JSON."
+PHASE_A_TODO_TOOL_DESC = "Record a 2-step plan (call once)."
+
+
+class _SlimPhaseAMiddleware(AgentMiddleware):
+    """Strip unused Filesystem/SubAgent tools & bloat prompts right before calling qwen2.5:3b."""
+
+    name = "SlimPhaseAMiddleware"
+
+    @staticmethod
+    def _trim_request(request: Any) -> Any:
+        raw_tools = list(getattr(request, "tools", None) or [])
+        filtered_tools = [
+            t
+            for t in raw_tools
+            if (getattr(t, "name", None) or (t.get("function", {}).get("name") if isinstance(t, dict) else None))
+            in PHASE_A_ALLOWED_TOOL_NAMES
+        ]
+        compact_sys = SystemMessage(content=f"{BOQ_ESTIMATOR_PROMPT}\n\n{PHASE_A_TODO_SYSTEM_PROMPT}")
+        return request.override(tools=filtered_tools, system_message=compact_sys)
+
+    def wrap_model_call(self, request: Any, handler: Any) -> Any:
+        return handler(self._trim_request(request))
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        return await handler(self._trim_request(request))
 
 
 def _dec(value: Any) -> Decimal:
@@ -645,15 +671,62 @@ def patch_boq_items(
 
 
 def create_boq_deep_agent():
-    """Instantiate the Deep Agent BOQ estimator with explicit TodoListMiddleware."""
+    """Instantiate the slimmed Deep Agent BOQ estimator with explicit TodoListMiddleware (< 2048 tok Phase A)."""
     return create_deep_agent(
         model=build_chat_ollama(temperature=0.0),
-        tools=RATE_TOOLS,
+        tools=PHASE_A_RATE_TOOLS,
         backend=StateBackend(),
-        middleware=[TodoListMiddleware()],
+        middleware=[
+            FilesystemMiddleware(
+                backend=StateBackend(),
+                tools=["read_file"],
+                system_prompt="",
+                custom_tool_descriptions={"read_file": "Read virtual file."},
+            ),
+            TodoListMiddleware(
+                system_prompt=PHASE_A_TODO_SYSTEM_PROMPT,
+                tool_description=PHASE_A_TODO_TOOL_DESC,
+            ),
+            _SlimPhaseAMiddleware(),
+        ],
         system_prompt=BOQ_ESTIMATOR_PROMPT,
         name="boq_estimator_deep_agent",
     )
+
+
+def estimate_phase_a_budget(
+    elements: list[ExtractedElement],
+    *,
+    rate_book_id: str = DEFAULT_RATE_BOOK_ID,
+    partition_id: str = "P-001",
+    project_name: str = "Budget Check",
+) -> dict[str, Any]:
+    """Pure-CPU estimate of outbound Phase A tool schemas + system prompt + user batch size."""
+    todo_mw = TodoListMiddleware(
+        system_prompt=PHASE_A_TODO_SYSTEM_PROMPT,
+        tool_description=PHASE_A_TODO_TOOL_DESC,
+    )
+    active_tools = list(PHASE_A_RATE_TOOLS) + list(todo_mw.tools)
+    tool_names = [t.name for t in active_tools]
+    tool_chars = sum(len(json.dumps(convert_to_openai_tool(t))) for t in active_tools)
+    sys_chars = len(BOQ_ESTIMATOR_PROMPT) + 2 + len(PHASE_A_TODO_SYSTEM_PROMPT)
+    shortlist = prefetch_shortlist(elements, rate_book_id=rate_book_id, limit=3)
+    user_text = (
+        f"partition_id={partition_id} | rate_book_id={rate_book_id} | project={project_name}\n"
+        f"Pre-fetched FTS5 top-3 candidates ({len(elements)} elements):\n"
+        f"{_format_shortlist_lines(elements, shortlist)}\n"
+        "Call write_todos ONCE, then reply with fenced BOQSelectionDraft JSON (no arithmetic)."
+    )
+    user_chars = len(user_text)
+    total_chars = tool_chars + sys_chars + user_chars
+    return {
+        "tool_names": tool_names,
+        "tool_chars": tool_chars,
+        "system_chars": sys_chars,
+        "user_chars": user_chars,
+        "total_chars": total_chars,
+        "estimated_tokens": round(total_chars / 4.0),
+    }
 
 
 def _format_shortlist_lines(
@@ -664,12 +737,14 @@ def _format_shortlist_lines(
     for el in elements:
         cands = shortlist.get(el.element_id, [])
         if cands:
+            best = f'"{cands[0]["rate_code"]}"'
             cand_str = ", ".join(f'"{c["rate_code"]}"' for c in cands)
         else:
+            best = '"UNRESOLVED"'
             cand_str = "NONE (set rate_code=\"UNRESOLVED\", unresolved=true)"
         lines.append(
             f'- element_id="{el.element_id}" | category="{el.category}" | subtype="{el.subtype}" '
-            f'| quantity={el.quantity} | unit="{el.unit}" | allowed_rate_codes=[{cand_str}]'
+            f'| quantity={el.quantity} | unit="{el.unit}" | best_match={best} | allowed_rate_codes=[{cand_str}]'
         )
     return "\n".join(lines)
 
@@ -707,11 +782,11 @@ _SELECTION_FINALIZER_PROMPT = ChatPromptTemplate.from_messages(
             "1. Emit EXACTLY one selection per input row.\n"
             "2. Copy `element_id`, `quantity` (> 0), and `unit` EXACTLY verbatim from each row. "
             "NEVER put a rate_code inside `element_id` and NEVER rename or omit an element.\n"
-            "3. Copy `rate_code` as a bare string from `allowed_rate_codes` (NO unit parentheses). "
-            "Choose the FIRST matching code in `allowed_rate_codes` (ranked best-match first, where #1 is "
-            "an exact subtype match when available) unless tool results explicitly override it. "
-            "If `allowed_rate_codes` is NONE / empty, set `rate_code=\"UNRESOLVED\"` and `unresolved=true` "
-            "while keeping the row's verbatim `element_id`, `quantity`, and `unit`.\n"
+            "3. Copy `rate_code` as a bare string (NO unit parentheses). "
+            "Unless `TOOL LOOKUPS` explicitly overrides a row, set `rate_code` to THAT row's `best_match` "
+            "(exact subtype / #1 BM25 hit). NEVER borrow a `rate_code` from another row. "
+            "If `best_match` is \"UNRESOLVED\" / `allowed_rate_codes` is NONE, set `rate_code=\"UNRESOLVED\"` "
+            "and `unresolved=true` while keeping the row's verbatim `element_id`, `quantity`, and `unit`.\n"
             "4. Never invent rate codes or substitute OTHER-MISC.",
         ),
         (
@@ -844,9 +919,8 @@ def _invoke_deep_agent_for_selections(
             + "\n"
         )
     user_prompt += (
-        "\nStep 1: Call write_todos ONCE with a 2-step plan (do NOT call write_todos again). "
-        "Step 2: Do NOT call read_file, write_file, or per-item search_rate_catalog; "
-        "reply directly with the fenced BOQSelectionDraft JSON (no arithmetic)."
+        "\nCall write_todos ONCE (and batch_search_rate_catalog ONLY if a row shows NONE). "
+        "Then reply with ONLY `READY` — do NOT emit JSON here."
     )
 
     # Bounded recursion limit (default 24, matching middleware overhead: ~7 steps per tool turn).
@@ -878,65 +952,34 @@ def _invoke_deep_agent_for_selections(
         files_out = result.get("files") or {}
         vfs_keys = sorted(files_out.keys())
 
-        # Prefer direct assistant JSON reply; check virtual file if agent wrote one.
-        candidates: list[str] = []
-        for m in reversed(msgs):
-            if isinstance(m, AIMessage) and m.content:
-                txt = m.content if isinstance(m.content, str) else " ".join(str(p) for p in m.content)
-                candidates.append(txt)
-                break
-        draft_file = _read_virtual_file_text(files_out, "/workspace/boq_selections.json")
-        if draft_file:
-            candidates.insert(0, draft_file)
-
-        for cand in candidates:
-            raw_json = _extract_json_block(cand)
-            if raw_json is not None and "selections" in raw_json:
-                parsed = BOQSelectionDraft.model_validate(raw_json)
-                got_ids = {s.element_id for s in parsed.selections}
-                if parsed.selections and expected_ids.issubset(got_ids):
-                    selections = parsed.selections
-                    break
-                if parsed.selections and not selections:
-                    # Keep partial valid selections only as diagnostic; trigger bridge below if incomplete.
-                    selections = parsed.selections
-        if selections and not expected_ids.issubset({s.element_id for s in selections}):
+        # Phase A is strictly planning/lookup-only (replies "READY", zero JSON generation).
+        # Always finalize via Phase B grammar-constrained method="json_schema" on qwen2.5:3b
+        # so double-generation latency is eliminated and ranked Literal enums apply uniformly.
+        tool_notes_list = [
+            str(m.content)[:500]
+            for m in msgs
+            if isinstance(m, ToolMessage) and "Updated todo list" not in str(m.content)
+        ]
+        synthesized = _synthesize_selections_json_schema(
+            partition_id=partition_id,
+            elements=elements,
+            shortlist=shortlist,
+            shortlist_text=shortlist_text,
+            tool_notes="\n".join(tool_notes_list),
+            prior_errors=prior_errors,
+        )
+        agent_steps += 1
+        got_ids = {s.element_id for s in synthesized}
+        if synthesized and expected_ids.issubset(got_ids):
+            selections = synthesized
+            mode = "deepagent_plus_json_schema"
+            fallback_used = False
+        else:
             logger.warning(
-                "Deep Agent partition %s missed element(s) %s; running json_schema synthesis.",
+                "json_schema synthesis for %s incomplete (missing=%s); falling back to FTS5 bridge.",
                 partition_id,
-                sorted(expected_ids - {s.element_id for s in selections}),
+                sorted(expected_ids - got_ids),
             )
-            selections = []
-
-        # Phase B (Article II): If Deep Agent finished cleanly (e.g. write_todos + optional batch tool)
-        # without emitting fenced JSON in its prose reply, synthesize BOQSelectionDraft via grammar-
-        # constrained method="json_schema" on the same single qwen2.5:3b instance (NO Python bridge!).
-        if not selections:
-            tool_notes_list = [
-                str(m.content)[:500]
-                for m in msgs
-                if isinstance(m, ToolMessage) and "Updated todo list" not in str(m.content)
-            ]
-            synthesized = _synthesize_selections_json_schema(
-                partition_id=partition_id,
-                elements=elements,
-                shortlist=shortlist,
-                shortlist_text=shortlist_text,
-                tool_notes="\n".join(tool_notes_list),
-                prior_errors=prior_errors,
-            )
-            agent_steps += 1
-            got_ids = {s.element_id for s in synthesized}
-            if synthesized and expected_ids.issubset(got_ids):
-                selections = synthesized
-                mode = "deepagent_plus_json_schema"
-                fallback_used = False
-            else:
-                logger.warning(
-                    "json_schema synthesis for %s incomplete (missing=%s); falling back to FTS5 bridge.",
-                    partition_id,
-                    sorted(expected_ids - got_ids),
-                )
     except Exception as exc:
         logger.warning(
             "Deep Agent partition %s fell back to FTS5 deterministic selection: %s",

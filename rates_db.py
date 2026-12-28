@@ -4,17 +4,24 @@ versioned regional/tiered rate books, and compact LangChain @tool definitions.
 
 from __future__ import annotations
 
+import argparse
+import csv
 import json
 import os
 import re
 import sqlite3
+import sys
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 
 from dotenv import load_dotenv
 from langchain_core.tools import tool
+from pydantic import ValidationError
+
+from schemas import RateImportReport, RateImportRow
 
 load_dotenv()
 
@@ -1349,7 +1356,276 @@ RATE_TOOLS = [
 ]
 
 
-if __name__ == "__main__":
+def _load_and_validate_import_rows(file_path: Path) -> tuple[list[RateImportRow], list[str]]:
+    """Parse CSV (utf-8-sig) or JSON and strictly validate every row before touching SQLite."""
+    suffix = file_path.suffix.lower()
+    raw_records: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    if suffix == ".csv":
+        required_cols = {"rate_code", "category", "subtype", "description", "unit", "unit_rate"}
+        with file_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            headers = {str(h).strip() for h in (reader.fieldnames or []) if h}
+            missing_cols = sorted(required_cols - headers)
+            if missing_cols:
+                return [], [f"CSV missing required column(s): {missing_cols}"]
+            for row in reader:
+                cleaned = {str(k).strip(): (v.strip() if isinstance(v, str) else v) for k, v in row.items() if k}
+                # Normalize empty optional numeric strings so Pydantic defaults apply cleanly.
+                for opt_num in ("wastage_pct", "gst_pct"):
+                    if cleaned.get(opt_num, "") == "":
+                        cleaned.pop(opt_num, None)
+                if cleaned.get("keywords") is None:
+                    cleaned["keywords"] = ""
+                raw_records.append(cleaned)
+    elif suffix == ".json":
+        payload = json.loads(file_path.read_text(encoding="utf-8-sig"))
+        if isinstance(payload, list):
+            raw_records = payload
+        elif isinstance(payload, dict) and isinstance(payload.get("rates"), list):
+            raw_records = payload["rates"]
+        else:
+            return [], ["JSON import file must be a list of rate objects or {'rates': [...]}."]
+    else:
+        return [], [f"Unsupported import format '{suffix}'. Expected .csv or .json."]
+
+    if not raw_records:
+        return [], ["Import file contains zero rate rows."]
+
+    validated: list[RateImportRow] = []
+    seen_codes: dict[str, int] = {}
+    for idx, raw in enumerate(raw_records, start=1):
+        if not isinstance(raw, dict):
+            errors.append(f"Row {idx}: expected JSON object, got {type(raw).__name__}")
+            continue
+        try:
+            item = RateImportRow.model_validate(raw)
+        except ValidationError as exc:
+            msg = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
+            errors.append(f"Row {idx}: {msg}")
+            continue
+        if item.rate_code in seen_codes:
+            errors.append(
+                f"Row {idx}: duplicate rate_code '{item.rate_code}' (first seen on row {seen_codes[item.rate_code]})"
+            )
+            continue
+        seen_codes[item.rate_code] = idx
+        validated.append(item)
+
+    return validated, errors
+
+
+def import_rate_book(
+    file_path: str | Path,
+    *,
+    rate_book_id: str,
+    mode: Literal["upsert", "insert_only"] = "upsert",
+    dry_run: bool = False,
+    create_book: bool = True,
+    region: str = "India-Custom",
+    tier: Literal["economy", "standard", "premium"] = "standard",
+    currency: str = "INR",
+    gst_mode: Literal["flat", "category_slab"] = "flat",
+    default_gst_pct: float = 18.0,
+    wastage_enabled: bool = False,
+    version: str | None = None,
+    db_path: Path | str | None = None,
+) -> RateImportReport:
+    """Atomically import a validated CSV/JSON CPWD/SOR schedule into a target rate book.
+
+    All rows are strictly validated before opening a write transaction. On ANY error
+    (schema mismatch, duplicate key, SQLite constraint), the transaction rolls back
+    completely leaving prior rates and FTS5 index untouched.
+    """
+    t0 = time.perf_counter()
+    src = Path(file_path)
+    if not src.exists():
+        raise FileNotFoundError(f"Rate import file not found: {src}")
+
+    rows, errors = _load_and_validate_import_rows(src)
+    if errors:
+        raise ValueError(f"Rate import validation failed ({len(errors)} error(s)): " + " | ".join(errors[:10]))
+
+    target_db = Path(db_path or os.getenv("RATES_DB_PATH", str(DEFAULT_DB_PATH)))
+    if not target_db.exists():
+        init_rates_db(db_path=target_db)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    effective_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    inserted = 0
+    updated = 0
+    skipped = 0
+    final_version = version or "1.0.0"
+
+    with _connect(target_db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            book_row = conn.execute(
+                "SELECT version, currency FROM rate_books WHERE rate_book_id = ?",
+                (rate_book_id,),
+            ).fetchone()
+            if book_row is None:
+                if not create_book:
+                    raise ValueError(f"Rate book '{rate_book_id}' does not exist and create_book=False.")
+                conn.execute(
+                    """
+                    INSERT INTO rate_books
+                        (rate_book_id, region, tier, version, currency, gst_mode,
+                         default_gst_pct, wastage_enabled, effective_date, is_default)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        rate_book_id,
+                        region,
+                        tier,
+                        final_version,
+                        currency,
+                        gst_mode,
+                        float(default_gst_pct),
+                        int(bool(wastage_enabled)),
+                        effective_date,
+                    ),
+                )
+            else:
+                final_version = version or str(book_row["version"])
+                if version is not None:
+                    conn.execute(
+                        "UPDATE rate_books SET version = ? WHERE rate_book_id = ?",
+                        (final_version, rate_book_id),
+                    )
+                currency = str(book_row["currency"])
+
+            existing_codes = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT rate_code FROM material_rates_v2 WHERE rate_book_id = ?",
+                    (rate_book_id,),
+                ).fetchall()
+            }
+
+            for item in rows:
+                exists = item.rate_code in existing_codes
+                if exists and mode == "insert_only":
+                    raise ValueError(
+                        f"Duplicate rate_code '{item.rate_code}' already exists in '{rate_book_id}' (mode=insert_only)."
+                    )
+                if not dry_run:
+                    conn.execute(
+                        """
+                        INSERT INTO material_rates_v2
+                            (rate_book_id, rate_code, category, subtype, description, keywords,
+                             unit, unit_rate, gst_pct, wastage_pct, currency, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(rate_book_id, rate_code) DO UPDATE SET
+                            category=excluded.category,
+                            subtype=excluded.subtype,
+                            description=excluded.description,
+                            keywords=excluded.keywords,
+                            unit=excluded.unit,
+                            unit_rate=excluded.unit_rate,
+                            gst_pct=excluded.gst_pct,
+                            wastage_pct=excluded.wastage_pct,
+                            currency=excluded.currency,
+                            updated_at=excluded.updated_at
+                        """,
+                        (
+                            rate_book_id,
+                            item.rate_code,
+                            item.category,
+                            item.subtype,
+                            item.description,
+                            item.keywords,
+                            item.unit,
+                            float(item.unit_rate),
+                            float(item.gst_pct),
+                            float(item.wastage_pct),
+                            currency,
+                            now_iso,
+                        ),
+                    )
+                if exists:
+                    updated += 1
+                else:
+                    inserted += 1
+
+            if dry_run:
+                fts_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM material_rates_fts WHERE rate_book_id = ?",
+                        (rate_book_id,),
+                    ).fetchone()[0]
+                )
+                conn.rollback()
+            else:
+                # Rebuild external-content FTS5 index atomically inside the same transaction.
+                conn.execute("INSERT INTO material_rates_fts(material_rates_fts) VALUES ('rebuild')")
+                fts_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM material_rates_fts WHERE rate_book_id = ?",
+                        (rate_book_id,),
+                    ).fetchone()[0]
+                )
+                conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return RateImportReport(
+        rate_book_id=rate_book_id,
+        rate_book_version=final_version,
+        source_file=str(src),
+        mode=mode,
+        dry_run=dry_run,
+        total_rows=len(rows),
+        inserted=inserted,
+        updated=updated,
+        skipped=skipped,
+        fts_rows_indexed=fts_count,
+        duration_ms=elapsed_ms,
+        errors=[],
+    )
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] == "import-rates":
+        parser = argparse.ArgumentParser(prog="rates_db.py import-rates")
+        parser.add_argument("--file", required=True, help="Path to CSV or JSON rate file.")
+        parser.add_argument("--rate-book-id", required=True, help="Target rate_book_id.")
+        parser.add_argument("--mode", choices=["upsert", "insert_only"], default="upsert")
+        parser.add_argument("--region", default="India-CPWD")
+        parser.add_argument("--tier", choices=["economy", "standard", "premium"], default="standard")
+        parser.add_argument("--gst-mode", choices=["flat", "category_slab"], default="flat")
+        parser.add_argument("--default-gst-pct", type=float, default=18.0)
+        parser.add_argument("--wastage-enabled", action="store_true")
+        parser.add_argument("--version", default=None)
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--db-path", default=None)
+        parsed = parser.parse_args(args_list[1:])
+        try:
+            report = import_rate_book(
+                parsed.file,
+                rate_book_id=parsed.rate_book_id,
+                mode=parsed.mode,
+                dry_run=parsed.dry_run,
+                create_book=True,
+                region=parsed.region,
+                tier=parsed.tier,
+                gst_mode=parsed.gst_mode,
+                default_gst_pct=parsed.default_gst_pct,
+                wastage_enabled=parsed.wastage_enabled,
+                version=parsed.version,
+                db_path=parsed.db_path,
+            )
+            print(report.model_dump_json(indent=2))
+            return 0
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
     out_db = init_rates_db()
     books = list_rate_books(out_db)
     base_rows = get_all_rates(out_db, rate_book_id=DEFAULT_RATE_BOOK_ID)
@@ -1357,3 +1633,8 @@ if __name__ == "__main__":
         f"Initialized {out_db} | books={[b['rate_book_id'] for b in books]} | "
         f"{DEFAULT_RATE_BOOK_ID} rates={len(base_rows)} | assemblies={len(SEED_ASSEMBLIES)}"
     )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

@@ -49,6 +49,7 @@ DEFAULT_SNAP_TOLERANCE_MM = float(os.getenv("SNAP_TOLERANCE_MM", "3.0"))
 DEFAULT_MAX_PDF_PAGES = int(os.getenv("MAX_PDF_PAGES", "10"))
 DEFAULT_OCR_TILE_DPI = int(os.getenv("OCR_TILE_DPI", "250"))
 DWG_CONVERT_TIMEOUT_SEC = int(os.getenv("DWG_CONVERT_TIMEOUT_SEC", "30"))
+MAX_BLOCK_RECURSION_DEPTH = int(os.getenv("MAX_BLOCK_RECURSION_DEPTH", "4"))
 IS1200_MIN_DEDUCTION_M2 = 0.5  # IS 1200: ignore openings < 0.5 m2; deduct >= 0.5 m2 on plaster/paint.
 
 # DXF $INSUNITS -> multiplier to meters
@@ -496,12 +497,142 @@ def _extract_dxf_table_schedules(msp: Any, scale_hint: float) -> list[ScheduleEn
     return entries
 
 
+def _scan_dxf_xrefs(doc: ezdxf.document.Drawing, dxf_dir: Path) -> list[str]:
+    """Surface external references (XREF) as structured warnings without fetching or crashing."""
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for blk in doc.blocks:
+        name = str(blk.name)
+        if name.startswith("*"):
+            continue
+        blk_ent = getattr(blk, "block", None)
+        dxf_rec = getattr(blk_ent, "dxf", None)
+        flags = int(dxf_rec.get("flags", 0) or 0) if dxf_rec is not None else 0
+        xref_path = str(dxf_rec.get("xref_path", "") or "").strip() if dxf_rec is not None else ""
+        is_xref = bool((flags & 4) or xref_path)
+        if not is_xref or name in seen:
+            continue
+        seen.add(name)
+        resolved_local = False
+        if xref_path:
+            xp = Path(xref_path)
+            resolved_local = xp.exists() or (dxf_dir / xp).exists()
+        if resolved_local:
+            warnings.append(f"XREF_DETECTED: block='{name}' path='{xref_path}' (external ref skipped).")
+        else:
+            warnings.append(
+                f"XREF_UNRESOLVED: block='{name}' path='{xref_path or '<unspecified>'}' (missing locally; skipped)."
+            )
+    return warnings
+
+
+def _count_paperspace_entities(doc: ezdxf.document.Drawing) -> tuple[int, int, list[str]]:
+    """Ignore PAPERSPACE geometry while returning ignored entity count, layout count, and optional text."""
+    geom_types = {"LINE", "LWPOLYLINE", "POLYLINE", "INSERT", "HATCH"}
+    ignored_geom = 0
+    ps_layouts = 0
+    ps_texts: list[str] = []
+    for lyt in doc.layouts:
+        if lyt.name.lower() == "model":
+            continue
+        ps_layouts += 1
+        for ent in lyt:
+            et = ent.dxftype()
+            if et in geom_types:
+                ignored_geom += 1
+            elif et in {"TEXT", "MTEXT"}:
+                raw_txt = ent.dxf.text if et == "TEXT" else ent.text
+                cleaned = re.sub(r"\s+", " ", str(raw_txt)).strip()
+                if cleaned and len(ps_texts) < 15:
+                    ps_texts.append(cleaned)
+    return ignored_geom, ps_layouts, ps_texts
+
+
+def _block_has_nested_inserts(doc: ezdxf.document.Drawing, block_name: str) -> bool:
+    """Return True if a block definition contains at least one child INSERT (composite/container block)."""
+    if block_name not in doc.blocks:
+        return False
+    blk = doc.blocks.get(block_name)
+    if blk is None:
+        return False
+    return any(child.dxftype() == "INSERT" for child in blk)
+
+
+def _extract_hatch_polygons(ent: Any, scale: float) -> list[Polygon]:
+    """Extract net closed Polygon(s) from a DXF HATCH entity, subtracting internal island/hole loops."""
+    raw_loops: list[Polygon] = []
+    paths = getattr(ent, "paths", None)
+    if paths is None:
+        return []
+    for bp in paths:
+        pts: list[tuple[float, float]] = []
+        vertices = getattr(bp, "vertices", None)
+        if vertices:
+            pts = [(float(v[0]) * scale, float(v[1]) * scale) for v in vertices]
+        else:
+            edges = getattr(bp, "edges", None) or []
+            segs: list[LineString] = []
+            for ed in edges:
+                etype = getattr(ed, "EDGE_TYPE", "")
+                if etype == "LineEdge":
+                    s = ed.start
+                    e = ed.end
+                    segs.append(LineString([(float(s[0]) * scale, float(s[1]) * scale), (float(e[0]) * scale, float(e[1]) * scale)]))
+                elif etype == "ArcEdge" and hasattr(ed, "flattening"):
+                    apts = [(float(p[0]) * scale, float(p[1]) * scale) for p in ed.flattening(0.05)]
+                    if len(apts) >= 2:
+                        segs.append(LineString(apts))
+            if segs:
+                for p in polygonize(segs):
+                    if p.area >= IS1200_MIN_DEDUCTION_M2:
+                        raw_loops.append(p if p.is_valid else make_valid(p))
+                continue
+        if len(pts) >= 3:
+            poly = Polygon(pts)
+            if not poly.is_valid:
+                poly = make_valid(poly)
+            if isinstance(poly, Polygon) and poly.area >= IS1200_MIN_DEDUCTION_M2:
+                raw_loops.append(poly)
+            elif hasattr(poly, "geoms"):
+                for g in poly.geoms:
+                    if isinstance(g, Polygon) and g.area >= IS1200_MIN_DEDUCTION_M2:
+                        raw_loops.append(g)
+
+    if not raw_loops:
+        return []
+    # Sort descending by area and subtract contained island/hole loops from enclosing outer loop.
+    ordered = sorted(raw_loops, key=lambda p: p.area, reverse=True)
+    consumed: set[int] = set()
+    net_polys: list[Polygon] = []
+    for i, outer in enumerate(ordered):
+        if i in consumed:
+            continue
+        cur = outer
+        for j in range(i + 1, len(ordered)):
+            if j in consumed:
+                continue
+            inner = ordered[j]
+            if outer.contains(inner.representative_point()):
+                diff = cur.difference(inner)
+                cur = diff if diff.is_valid else make_valid(diff)
+                consumed.add(j)
+        if cur.area >= IS1200_MIN_DEDUCTION_M2:
+            if isinstance(cur, Polygon):
+                net_polys.append(cur)
+            elif hasattr(cur, "geoms"):
+                for g in cur.geoms:
+                    if isinstance(g, Polygon) and g.area >= IS1200_MIN_DEDUCTION_M2:
+                        net_polys.append(g)
+    return net_polys
+
+
 def _parse_dxf_cpu(
     path: Path,
     *,
     snap_tolerance_mm: float = DEFAULT_SNAP_TOLERANCE_MM,
     deduct_openings_from_walls: bool = False,
     client_id: str = "default",
+    max_block_depth: int = MAX_BLOCK_RECURSION_DEPTH,
 ) -> dict[str, Any]:
     doc = ezdxf.readfile(str(path))
     insunits_code = int(doc.header.get("$INSUNITS", 6))
@@ -513,11 +644,27 @@ def _parse_dxf_cpu(
     except Exception:
         active_aliases = []
     alias_notes: list[str] = []
+    hardening_warnings: list[str] = []
     seen_alias_warnings: set[str] = set()
+    seen_hardening: set[str] = set()
     block_alias_provenance: dict[tuple[str, str, str], str] = {}
     wall_alias_provenance: dict[str, str] = {}
     room_alias_provenance: list[str] = []
     ceiling_alias_provenance: list[str] = []
+
+    def _add_hardening_warning(msg: str) -> None:
+        if msg not in seen_hardening:
+            seen_hardening.add(msg)
+            hardening_warnings.append(msg)
+
+    # Feature 006: XREF scan & PAPERSPACE layout isolation warning (MODELSPACE geometry only).
+    for xw in _scan_dxf_xrefs(doc, path.parent):
+        _add_hardening_warning(xw)
+    ps_geom_count, ps_layout_count, ps_texts = _count_paperspace_entities(doc)
+    if ps_geom_count > 0:
+        _add_hardening_warning(
+            f"PAPERSPACE_IGNORED: ignored {ps_geom_count} geometry entity(ies) across {ps_layout_count} paperspace layout(s)."
+        )
 
     msp = doc.modelspace()
     units_name, scale, scale_verified, scale_source, scale_candidates, scale_warnings = (
@@ -530,14 +677,24 @@ def _parse_dxf_cpu(
 
     raw_wall_segments: list[tuple[tuple[float, float], tuple[float, float], str, str]] = []
     explicit_rooms: list[tuple[str, list[tuple[float, float]]]] = []
+    hatch_rooms: list[tuple[str, Polygon]] = []
     ceiling_area = 0.0
     block_counts: dict[tuple[str, str, str, str | None, float | None, float | None], int] = {}
     opening_points: list[tuple[float, float, str, float]] = []  # (x, y, category, area_m2)
-    texts: list[str] = []
+    texts: list[str] = list(ps_texts)
+    expanded_block_count = 0
 
-    for ent in msp:
+    def _process_entity(
+        ent: Any,
+        *,
+        depth: int,
+        visited_blocks: frozenset[str],
+        inherited_layer: str | None = None,
+    ) -> None:
+        nonlocal ceiling_area, expanded_block_count
         etype = ent.dxftype()
-        layer = str(ent.dxf.layer)
+        raw_layer = str(ent.dxf.layer)
+        layer = inherited_layer if (inherited_layer and raw_layer == "0") else raw_layer
         layer_u = layer.upper()
         alias_hit = match_layer_alias(layer, active_aliases)
 
@@ -608,8 +765,46 @@ def _parse_dxf_cpu(
                 for i in range(len(pts) - 1):
                     raw_wall_segments.append((pts[i], pts[i + 1], subtype, layer))
 
+        elif etype == "HATCH":
+            is_room_hatch = (
+                (alias_hit is not None and alias_hit["category"] in {"room", "flooring"})
+                or (alias_hit is None and ("ROOM" in layer_u or "FLR" in layer_u or "FLOOR" in layer_u))
+            )
+            if is_room_hatch:
+                for hp in _extract_hatch_polygons(ent, scale):
+                    hatch_rooms.append((layer, hp))
+                    if alias_hit is not None:
+                        prov = f"alias:{alias_hit['layer_pattern']}"
+                        if prov not in room_alias_provenance:
+                            room_alias_provenance.append(prov)
+
         elif etype == "INSERT":
             bname = str(ent.dxf.name)
+            bname_u = bname.upper()
+            # Feature 006: Guard cycles and recursively expand composite/nested INSERT blocks via virtual_entities().
+            if bname_u in visited_blocks:
+                _add_hardening_warning(f"BLOCK_CYCLE_DETECTED: circular reference to '{bname}' skipped.")
+                return
+            if _block_has_nested_inserts(doc, bname):
+                if depth >= max_block_depth:
+                    _add_hardening_warning(
+                        f"BLOCK_DEPTH_CAPPED: nested block '{bname}' exceeded MAX_BLOCK_RECURSION_DEPTH={max_block_depth}."
+                    )
+                    return
+                expanded_block_count += 1
+                next_visited = visited_blocks | {bname_u}
+                try:
+                    for v_ent in ent.virtual_entities():
+                        _process_entity(
+                            v_ent,
+                            depth=depth + 1,
+                            visited_blocks=next_visited,
+                            inherited_layer=(layer if layer != "0" else None),
+                        )
+                except Exception as exc:
+                    _add_hardening_warning(f"BLOCK_EXPAND_FAILED: '{bname}' skipped ({type(exc).__name__}: {exc}).")
+                return
+
             if alias_hit is not None:
                 cat, sub = alias_hit["category"], alias_hit["subtype"]
                 block_alias_provenance[(cat, sub, layer)] = f"alias:{alias_hit['layer_pattern']}"
@@ -681,10 +876,43 @@ def _parse_dxf_cpu(
             if cleaned:
                 texts.append(cleaned)
 
+    for ent in msp:
+        _process_entity(ent, depth=0, visited_blocks=frozenset())
+
+    if expanded_block_count:
+        _add_hardening_warning(
+            f"NESTED_BLOCKS_EXPANDED: recursively expanded {expanded_block_count} composite INSERT(s)."
+        )
+
     # Feature 002: CPU shapely snapping & room polygonization
     snap_tol_m = max(0.0, float(snap_tolerance_mm)) * 0.001
     snapped_walls = _snap_endpoints_and_segments(raw_wall_segments, tol_m=snap_tol_m)
     room_areas, geom_warnings = _polygonize_rooms_cpu(snapped_walls, explicit_rooms)
+
+    # Feature 006: HATCH room area fallback strictly when closed LWPOLYLINE/snapped room polygons
+    # are absent for that zone/layer (zero double-counting on case_01..case_03).
+    hatch_used = False
+    if hatch_rooms:
+        existing_room_layers = {lyr.upper() for lyr, _ in room_areas}
+        explicit_polys = [Polygon(pts) for _, pts in explicit_rooms if len(pts) >= 3]
+        added_hatch_areas: list[tuple[str, float]] = []
+        for h_layer, h_poly in hatch_rooms:
+            if h_layer.upper() in existing_room_layers:
+                continue
+            if any(ep.is_valid and h_poly.intersects(ep) for ep in explicit_polys):
+                continue
+            if not room_areas or h_layer.upper() not in existing_room_layers:
+                added_hatch_areas.append((h_layer, float(h_poly.area)))
+        if not room_areas and added_hatch_areas:
+            room_areas.extend(added_hatch_areas)
+            hatch_used = True
+            total_h = round(sum(a for _, a in added_hatch_areas), 2)
+            _add_hardening_warning(
+                f"HATCH_ROOM_FALLBACK: extracted {len(added_hatch_areas)} hatched room polygon(s) totaling {total_h:.2f} m2."
+            )
+        elif room_areas and not explicit_rooms and added_hatch_areas:
+            # Polygonized walls already produced room areas: skip HATCH to prevent double-counting.
+            pass
 
     # Wall lengths + IS 1200 opening deduction tracking (gross preserved for masonry baseline!)
     wall_len_by_subtype: dict[str, tuple[float, str, list[LineString]]] = {}
@@ -713,7 +941,7 @@ def _parse_dxf_cpu(
         if best_sub is not None:
             deduction_by_subtype[best_sub] = deduction_by_subtype.get(best_sub, 0.0) + area_m2
 
-    warnings: list[str] = list(scale_warnings) + geom_warnings + alias_notes
+    warnings: list[str] = list(scale_warnings) + geom_warnings + alias_notes + hardening_warnings
     if ignored_small_openings:
         warnings.append(
             f"IS 1200: ignored {ignored_small_openings} opening(s) < {IS1200_MIN_DEDUCTION_M2} m2 for deduction."
@@ -768,7 +996,7 @@ def _parse_dxf_cpu(
                 quantity=total_room,
                 unit="m2",
                 dimensions_note=(
-                    f"{len(room_areas)} room polygons combined"
+                    f"{len(room_areas)} {'HATCH boundary' if hatch_used else 'room'} polygons combined"
                     + (f" | {', '.join(room_alias_provenance)}" if room_alias_provenance else "")
                 ),
                 confidence=0.95,

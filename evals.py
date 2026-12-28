@@ -54,6 +54,8 @@ class EvalCaseReport(BaseModel):
     latency_sec: float
     vram_steady_mb: int | None = None
     vram_peak_mb: int | None = None
+    device_peak_mb: int | None = None
+    compute_peak_mb: int | None = None
     vram_budget_ok: bool | None = None
     scores: dict[str, float] = Field(default_factory=dict)
 
@@ -70,6 +72,8 @@ class EvalSummaryReport(BaseModel):
     max_vram_mb: int = 2300
     total_cases: int
     overall_vram_peak_mb: int | None
+    overall_device_peak_mb: int | None = None
+    overall_compute_peak_mb: int | None = None
     all_vram_within_budget: bool | None
     agent_fallback_rate: float = 0.0
     go_no_go_checks: dict[str, bool] = Field(default_factory=dict)
@@ -78,8 +82,14 @@ class EvalSummaryReport(BaseModel):
     cases: list[EvalCaseReport]
 
 
-def _sample_vram_once_mb() -> int | None:
-    """Read current GPU memory used in MiB via pynvml, with nvidia-smi fallback."""
+def _sample_vram_pair_mb() -> tuple[int | None, int | None]:
+    """Read (device_used_mb, compute_apps_used_mb) via pynvml, with nvidia-smi fallback.
+
+    Separates system-wide WDDM desktop/browser spikes (`device_used_mb`) from actual
+    compute process allocations such as llama-server.exe + Python (`compute_apps_used_mb`).
+    """
+    device_mb: int | None = None
+    compute_mb: int | None = None
     try:
         import pynvml
 
@@ -87,49 +97,110 @@ def _sample_vram_once_mb() -> int | None:
         try:
             handle = pynvml.nvmlDeviceGetHandleByIndex(0)
             info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            return int(round(info.used / (1024.0 * 1024.0)))
+            device_mb = int(round(info.used / (1024.0 * 1024.0)))
+            try:
+                procs = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
+                total_bytes = sum(
+                    int(p.usedGpuMemory)
+                    for p in procs
+                    if getattr(p, "usedGpuMemory", None) is not None and int(p.usedGpuMemory) > 0
+                )
+                if procs or total_bytes > 0:
+                    compute_mb = int(round(total_bytes / (1024.0 * 1024.0)))
+            except Exception:
+                compute_mb = None
         finally:
             pynvml.nvmlShutdown()
     except Exception:
         pass
 
-    try:
-        proc = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=True,
-        )
-        return int(float(proc.stdout.strip().splitlines()[0]))
-    except Exception:
-        return None
+    if device_mb is None:
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=True,
+            )
+            device_mb = int(float(proc.stdout.strip().splitlines()[0]))
+        except Exception:
+            device_mb = None
+
+    if compute_mb is None and device_mb is not None:
+        try:
+            cproc = subprocess.run(
+                ["nvidia-smi", "--query-compute-apps=used_memory", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=True,
+            )
+            vals = []
+            for ln in cproc.stdout.splitlines():
+                txt = ln.strip()
+                if not txt or "N/A" in txt.upper():
+                    continue
+                vals.append(float(txt))
+            if vals:
+                compute_mb = int(round(sum(vals)))
+        except Exception:
+            compute_mb = None
+
+    return device_mb, compute_mb
+
+
+def _sample_vram_once_mb() -> int | None:
+    """Backward-compatible single device-wide GPU memory reading in MiB."""
+    device_mb, _ = _sample_vram_pair_mb()
+    return device_mb
 
 
 class PeakVRAMSampler:
-    """Background daemon thread polling GPU memory usage at 250ms intervals."""
+    """Background daemon thread polling device-wide and compute-process VRAM at 250ms intervals."""
 
     def __init__(self, interval_sec: float = 0.25, sampler_fn=None) -> None:
         self.interval_sec = max(0.05, float(interval_sec))
-        self._sampler_fn = sampler_fn or _sample_vram_once_mb
+        self._sampler_fn = sampler_fn or _sample_vram_pair_mb
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.samples_mb: list[int] = []
+        self.compute_samples_mb: list[int] = []
         self.steady_mb: int | None = None
         self.peak_mb: int | None = None
+        self.device_peak_mb: int | None = None
+        self.compute_steady_mb: int | None = None
+        self.compute_peak_mb: int | None = None
+
+    def _read_pair(self) -> tuple[int | None, int | None]:
+        raw = self._sampler_fn()
+        if isinstance(raw, tuple):
+            dev_v, cmp_v = raw[0], raw[1]
+            return (
+                int(dev_v) if dev_v is not None else None,
+                int(cmp_v) if cmp_v is not None else None,
+            )
+        return (int(raw) if raw is not None else None), None
+
+    def _record(self, dev_v: int | None, cmp_v: int | None, *, is_initial: bool = False) -> None:
+        if dev_v is not None:
+            if is_initial and self.steady_mb is None:
+                self.steady_mb = dev_v
+            self.samples_mb.append(dev_v)
+        if cmp_v is not None:
+            if is_initial and self.compute_steady_mb is None:
+                self.compute_steady_mb = cmp_v
+            self.compute_samples_mb.append(cmp_v)
 
     def _poll_loop(self) -> None:
         while not self._stop.is_set():
-            val = self._sampler_fn()
-            if val is not None:
-                self.samples_mb.append(int(val))
+            dev_v, cmp_v = self._read_pair()
+            self._record(dev_v, cmp_v)
             self._stop.wait(self.interval_sec)
 
     def __enter__(self) -> "PeakVRAMSampler":
-        first = self._sampler_fn()
-        if first is not None:
-            self.steady_mb = int(first)
-            self.samples_mb.append(int(first))
+        dev_v, cmp_v = self._read_pair()
+        self._record(dev_v, cmp_v, is_initial=True)
         self._stop.clear()
         self._thread = threading.Thread(target=self._poll_loop, daemon=True, name="vram-sampler")
         self._thread.start()
@@ -139,10 +210,11 @@ class PeakVRAMSampler:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
-        last = self._sampler_fn()
-        if last is not None:
-            self.samples_mb.append(int(last))
+        dev_v, cmp_v = self._read_pair()
+        self._record(dev_v, cmp_v)
         self.peak_mb = max(self.samples_mb) if self.samples_mb else None
+        self.device_peak_mb = self.peak_mb
+        self.compute_peak_mb = max(self.compute_samples_mb) if self.compute_samples_mb else None
 
 
 def compute_line_item_metrics(
@@ -512,7 +584,16 @@ def build_summary_report(
 ) -> EvalSummaryReport:
     peaks = [c.vram_peak_mb for c in case_reports if c.vram_peak_mb is not None]
     overall_peak = max(peaks) if peaks else None
-    all_vram_ok = None if overall_peak is None else (overall_peak <= max_vram_mb)
+    device_peaks = [
+        (c.device_peak_mb if c.device_peak_mb is not None else c.vram_peak_mb)
+        for c in case_reports
+        if c.device_peak_mb is not None or c.vram_peak_mb is not None
+    ]
+    compute_peaks = [c.compute_peak_mb for c in case_reports if c.compute_peak_mb is not None]
+    overall_device_peak = max(device_peaks) if device_peaks else overall_peak
+    overall_compute_peak = max(compute_peaks) if compute_peaks else None
+    gating_peak = overall_compute_peak if overall_compute_peak is not None else overall_peak
+    all_vram_ok = None if gating_peak is None else (gating_peak <= max_vram_mb)
 
     score_keys = [
         "schema_validity",
@@ -543,7 +624,7 @@ def build_summary_report(
     )
     checks = compute_go_no_go_checks(
         case_reports,
-        overall_vram_peak_mb=overall_peak,
+        overall_vram_peak_mb=gating_peak,
         max_vram_mb=max_vram_mb,
         ref_by_name=ref_by_name,
     )
@@ -556,7 +637,9 @@ def build_summary_report(
         steady_vram_mb_limit=steady_vram_mb_limit,
         max_vram_mb=max_vram_mb,
         total_cases=len(case_reports),
-        overall_vram_peak_mb=overall_peak,
+        overall_vram_peak_mb=gating_peak,
+        overall_device_peak_mb=overall_device_peak,
+        overall_compute_peak_mb=overall_compute_peak,
         all_vram_within_budget=all_vram_ok,
         agent_fallback_rate=fallback_rate,
         go_no_go_checks=checks,
@@ -584,6 +667,146 @@ def _ensure_dataset(examples: list[dict[str, Any]], dataset_name: str) -> str:
     return dataset_name
 
 
+def build_synthetic_cpwd_1000_rows(count: int = 1000) -> list[dict[str, Any]]:
+    """Generate a deterministic synthetic Indian CPWD/DSR-style schedule (used inside tmp_path only)."""
+    templates = [
+        ("wall", "m2", "brick", "burnt clay brick masonry wall mortar"),
+        ("wall", "m2", "aac", "autoclaved aerated concrete block partition wall"),
+        ("wall", "m2", "rcc", "reinforced cement concrete shear wall formwork"),
+        ("wall", "m2", "drywall", "gypsum board drywall partition GI stud"),
+        ("door", "nos", "flush", "solid core flush door shutter frame hardware"),
+        ("door", "nos", "teak", "seasoned teakwood panel entrance door lockset"),
+        ("door", "nos", "fire", "fire rated steel door panic bar closer"),
+        ("window", "nos", "alu", "powder coated aluminium sliding window glazing"),
+        ("window", "nos", "upvc", "upvc casement window double glazed mesh"),
+        ("room", "m2", "tile", "vitrified ceramic floor tile adhesive grout"),
+        ("flooring", "m2", "granite", "polished granite slab flooring mirror finish"),
+        ("flooring", "m2", "marble", "makrana italian marble flooring diamond polish"),
+        ("flooring", "m2", "epoxy", "self levelling industrial epoxy floor coating"),
+        ("slab", "m3", "conc", "ready mix concrete M25 M30 pour vibration"),
+        ("slab", "m2", "shutter", "plywood steel centering shuttering slab beam"),
+        ("ceiling", "m2", "gypsum", "false ceiling gypsum board peripheral channel"),
+        ("ceiling", "m2", "acoustic", "mineral fiber acoustic grid ceiling tile"),
+        ("fixture", "nos", "wc", "ceramic water closet concealed cistern sanitary"),
+        ("fixture", "nos", "basin", "wash basin mixer vanity countertop plumbing"),
+        ("fixture", "nos", "led", "recessed led luminaire ceiling panel electrical"),
+        ("other", "m2", "plaster", "cement sand plaster smooth trowel finish"),
+        ("other", "m2", "paint", "acrylic emulsion primer putty interior paint"),
+        ("other", "m", "skirting", "ceramic vitrified skirting running meter"),
+        ("other", "m", "pipe", "cpvc upvc water supply drainage pipeline"),
+        ("other", "ls", "testing", "hydrostatic pressure testing commissioning allowance"),
+    ]
+    grades = ["M15", "M20", "M25", "M30", "100mm", "115mm", "150mm", "200mm", "230mm", "300mm"]
+    finishes = ["matt", "gloss", "satin", "textured", "natural", "anodized", "laminated", "marine", "heavy", "standard"]
+    specs = ["alpha", "beta", "gamma", "delta", "series1", "series2", "gradeA", "gradeB", "type1", "type2"]
+    rows: list[dict[str, Any]] = []
+    for i in range(count):
+        cat, unit, slug, kw = templates[i % len(templates)]
+        g = grades[(i // len(templates)) % len(grades)]
+        f = finishes[(i // (len(templates) * 2)) % len(finishes)]
+        s = specs[(i // (len(templates) * 4)) % len(specs)]
+        variant = f"v{i:04d}"
+        rows.append(
+            {
+                "rate_code": f"CPWD-{cat[:3].upper()}-{i + 1:04d}",
+                "category": cat,
+                "subtype": f"{slug}_{g.lower()}_{f}_{s}_{variant}",
+                "description": f"CPWD DSR item {i + 1:04d} {g} {f} {s} {kw}",
+                "keywords": f"cpwd dsr {kw} {g.lower()} {f} {s} {variant}",
+                "unit": unit,
+                "unit_rate": round(180.0 + (i % 50) * 145.5, 2),
+                "wastage_pct": float(i % 6),
+                "gst_pct": 12.0 if cat in {"slab", "room"} else (28.0 if slug in {"wc", "basin"} else 18.0),
+            }
+        )
+    return rows
+
+
+def run_fts1000_benchmark(work_dir: Path | None = None, *, count: int = 1000) -> dict[str, Any]:
+    """Benchmark FTS5 BM25 latency, top-3 recall, and CATALOG_MISS_REVIEW false positives at 1,000-row scale."""
+    import tempfile
+
+    from rates_db import find_best_rate, import_rate_book, init_rates_db, search_rate_catalog_fts
+
+    def _exec(root: Path) -> dict[str, Any]:
+        db_file = root / "cpwd_bench.db"
+        init_rates_db(db_path=db_file, json_path=root / "rates_fallback.json")
+        src_json = root / "cpwd_1000.json"
+        rows = build_synthetic_cpwd_1000_rows(count)
+        src_json.write_text(json.dumps(rows), encoding="utf-8")
+
+        rb_id = "IN-CPWD-SYNTH-1000"
+        report = import_rate_book(
+            src_json,
+            rate_book_id=rb_id,
+            region="India-CPWD",
+            tier="standard",
+            gst_mode="category_slab",
+            db_path=db_file,
+        )
+
+        # Sample 100 deterministic queries spanning all 25 templates.
+        step = max(1, count // 100)
+        sample_rows = rows[::step][:100]
+        latencies_ms: list[float] = []
+        top3_hits = 0
+        for r in sample_rows:
+            query_txt = r["subtype"].replace("_", " ")
+            t0 = time.perf_counter()
+            hits = search_rate_catalog_fts(
+                query_txt,
+                category=r["category"],
+                unit=r["unit"],
+                rate_book_id=rb_id,
+                limit=3,
+                db_path=db_file,
+            )
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            if any(h["rate_code"] == r["rate_code"] for h in hits):
+                top3_hits += 1
+
+        # Verify 0% false positives on clearly out-of-catalog specialty items.
+        specialty_queries = [
+            ("fixture", "centrifugal_chiller_50tr", "nos"),
+            ("door", "automatic_revolving_door", "nos"),
+            ("wall", "curtain_glass_wall", "m2"),
+            ("other", "passenger_elevator_10p", "nos"),
+            ("fixture", "diesel_generator_500kva", "nos"),
+            ("room", "cleanroom_iso5_epoxy_pod", "m2"),
+            ("window", "motorized_skylight_dome", "nos"),
+            ("slab", "helipad_post_tension_deck", "m3"),
+            ("ceiling", "holographic_baffle_array", "m2"),
+            ("other", "cryogenic_storage_tank", "nos"),
+        ]
+        false_positives = 0
+        for cat, sub, unit in specialty_queries:
+            if find_best_rate(cat, sub, unit, rate_book_id=rb_id, allow_fallback=False, db_path=db_file) is not None:
+                false_positives += 1
+
+        latencies_ms.sort()
+        p50 = round(latencies_ms[len(latencies_ms) // 2], 3)
+        p95 = round(latencies_ms[min(len(latencies_ms) - 1, int(0.95 * len(latencies_ms)))], 3)
+        top3_recall = round(top3_hits / len(sample_rows), 4)
+        fp_rate = round(false_positives / len(specialty_queries), 4)
+        passed = p95 < 50.0 and top3_recall >= 0.95 and fp_rate == 0.0
+        return {
+            "rate_book_id": rb_id,
+            "catalog_size": report.total_rows,
+            "import_duration_ms": report.duration_ms,
+            "queries_run": len(sample_rows),
+            "latency_p50_ms": p50,
+            "latency_p95_ms": p95,
+            "top3_recall": top3_recall,
+            "catalog_miss_fp_rate": fp_rate,
+            "passed": passed,
+        }
+
+    if work_dir is not None:
+        return _exec(work_dir)
+    with tempfile.TemporaryDirectory() as td:
+        return _exec(Path(td))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run CAD-to-BOQ evaluation & VRAM telemetry harness.")
     parser.add_argument("--offline", action="store_true", help="Run locally without uploading to LangSmith.")
@@ -591,6 +814,11 @@ def main() -> None:
         "--deterministic",
         action="store_true",
         help="Run CPU-only deterministic intake/costing/validator (zero Ollama / zero GPU).",
+    )
+    parser.add_argument(
+        "--benchmark-fts1000",
+        action="store_true",
+        help="Run deterministic 1,000-row CPWD/DSR FTS5 benchmark in a temp directory.",
     )
     parser.add_argument(
         "--subset",
@@ -603,6 +831,13 @@ def main() -> None:
     parser.add_argument("--skip-vision", action="store_true", help="Disable vision/OCR on PDF cases.")
     parser.add_argument("--output-dir", type=str, default="eval_reports", help="Directory for gitignored JSON report.")
     args = parser.parse_args()
+
+    if args.benchmark_fts1000:
+        res = run_fts1000_benchmark()
+        print(json.dumps(res, indent=2))
+        if not res["passed"]:
+            sys.exit(1)
+        return
 
     examples = _load_examples(subset=args.subset)
     ref_by_name = {e["inputs"]["case_name"]: e["outputs"] for e in examples}
@@ -628,6 +863,8 @@ def main() -> None:
             out["_latency_sec"] = dt
             out["_vram_steady_mb"] = sampler.steady_mb
             out["_vram_peak_mb"] = sampler.peak_mb
+            out["_device_peak_mb"] = sampler.device_peak_mb
+            out["_compute_peak_mb"] = sampler.compute_peak_mb
             return out
 
         def _ls_eval(key: str):
@@ -668,6 +905,9 @@ def main() -> None:
             ref = ref_by_name.get(cname, {})
             sc = evaluate_case_scores(out, ref)
             peak = out.get("_vram_peak_mb")
+            dev_peak = out.get("_device_peak_mb", peak)
+            cmp_peak = out.get("_compute_peak_mb")
+            gating = cmp_peak if cmp_peak is not None else peak
             case_reports.append(
                 EvalCaseReport(
                     case_name=cname,
@@ -681,7 +921,9 @@ def main() -> None:
                     latency_sec=float(out.get("_latency_sec", 0.0)),
                     vram_steady_mb=out.get("_vram_steady_mb"),
                     vram_peak_mb=peak,
-                    vram_budget_ok=(None if peak is None else peak <= args.max_vram_mb),
+                    device_peak_mb=dev_peak,
+                    compute_peak_mb=cmp_peak,
+                    vram_budget_ok=(None if gating is None else gating <= args.max_vram_mb),
                     scores=sc,
                 )
             )
@@ -693,12 +935,16 @@ def main() -> None:
             t0 = time.perf_counter()
             if args.deterministic:
                 out = _run_deterministic_case(inp)
-                steady_mb, peak_mb = None, None
+                steady_mb, peak_mb, dev_peak, cmp_peak = None, None, None, None
             else:
                 with PeakVRAMSampler(interval_sec=0.25) as sampler:
                     out = _run_live_case(inp, run_vision=not args.skip_vision)
-                steady_mb, peak_mb = sampler.steady_mb, sampler.peak_mb
+                steady_mb = sampler.steady_mb
+                peak_mb = sampler.peak_mb
+                dev_peak = sampler.device_peak_mb
+                cmp_peak = sampler.compute_peak_mb
             dt = round(time.perf_counter() - t0, 3)
+            gating = cmp_peak if cmp_peak is not None else peak_mb
             sc = evaluate_case_scores(out, ref)
             case_reports.append(
                 EvalCaseReport(
@@ -713,7 +959,9 @@ def main() -> None:
                     latency_sec=dt,
                     vram_steady_mb=steady_mb,
                     vram_peak_mb=peak_mb,
-                    vram_budget_ok=(None if peak_mb is None else peak_mb <= args.max_vram_mb),
+                    device_peak_mb=dev_peak,
+                    compute_peak_mb=cmp_peak,
+                    vram_budget_ok=(None if gating is None else gating <= args.max_vram_mb),
                     scores=sc,
                 )
             )
@@ -739,11 +987,14 @@ def main() -> None:
             f"  {c.case_name:<36} [{c.suite}/{c.modality}] status={c.status:<11} "
             f"dt={c.latency_sec:>5.2f}s f1={c.scores.get('line_item_f1', 0.0):.2f} "
             f"rate={c.scores.get('rate_mapping_accuracy', 0.0):.2f} "
-            f"fp={int(c.first_pass_validator_ok)} vram={c.vram_peak_mb}MiB"
+            f"fp={int(c.first_pass_validator_ok)} dev={c.device_peak_mb}MiB cmp={c.compute_peak_mb}MiB"
         )
     print(f"\nAggregate: {json.dumps(summary.aggregate_scores)}")
     print(f"Latency by modality: {json.dumps(summary.latency_by_modality)}")
-    print(f"Peak VRAM: {summary.overall_vram_peak_mb} MiB (limit {args.max_vram_mb} MiB)")
+    print(
+        f"Peak VRAM: device={summary.overall_device_peak_mb} MiB | "
+        f"compute={summary.overall_compute_peak_mb} MiB (limit {args.max_vram_mb} MiB)"
+    )
     print(f"Agent fallback rate: {summary.agent_fallback_rate:.2%}")
     print(f"Go/No-Go: {json.dumps(summary.go_no_go_checks)}")
     print(f"Report saved: {report_path}")

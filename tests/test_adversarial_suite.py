@@ -1,4 +1,4 @@
-"""Feature 004 tests: 17-case adversarial fixture suite integrity & deterministic checks."""
+"""Feature 004/006 tests: 20-case adversarial fixture suite integrity & deterministic checks."""
 
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ from sample_generator import generate_all_samples
 
 def test_generate_17_fixtures_reproducibly_and_baseline_unchanged(tmp_path: Path) -> None:
     manifest = generate_all_samples(out_dir=tmp_path, include_adversarial=True, overwrite_baseline=True)
-    assert len(manifest) == 17
+    assert len(manifest) == 20
 
     baseline = {k: v for k, v in manifest.items() if v.get("suite") == "baseline"}
     adv = {k: v for k, v in manifest.items() if v.get("suite") == "adversarial"}
     assert len(baseline) == 5
-    assert len(adv) == 12
+    assert len(adv) == 15
 
     for name, meta in manifest.items():
         assert Path(meta["file_path"]).exists(), f"Missing fixture file {name}"

@@ -298,6 +298,41 @@ class LayerAlias(BaseModel):
     notes: str = ""
 
 
+class RateImportRow(BaseModel):
+    """Validated row schema for bulk CSV/JSON CPWD/SOR rate-book imports."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rate_code: str = Field(..., min_length=2, max_length=64)
+    category: ElementCategory
+    subtype: str = Field(..., min_length=1, max_length=128)
+    description: str = Field(..., min_length=2, max_length=500)
+    keywords: str = Field(default="")
+    unit: UnitType
+    unit_rate: float = Field(..., ge=0.0)
+    wastage_pct: float = Field(default=0.0, ge=0.0, le=50.0)
+    gst_pct: float = Field(default=18.0, ge=0.0, le=28.0)
+
+
+class RateImportReport(BaseModel):
+    """Transactional summary returned by rates_db.import_rate_book()."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rate_book_id: str
+    rate_book_version: str
+    source_file: str
+    mode: Literal["upsert", "insert_only"]
+    dry_run: bool = False
+    total_rows: int = Field(..., ge=0)
+    inserted: int = Field(..., ge=0)
+    updated: int = Field(..., ge=0)
+    skipped: int = Field(..., ge=0)
+    fts_rows_indexed: int = Field(..., ge=0)
+    duration_ms: float = Field(..., ge=0.0)
+    errors: list[str] = Field(default_factory=list)
+
+
 class CorrectionEntry(BaseModel):
     """Audit record persisted whenever a human overrides BOQ items via /resume-boq."""
 
