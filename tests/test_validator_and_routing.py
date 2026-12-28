@@ -22,6 +22,16 @@ def setup_db_and_samples() -> None:
         generate_all_samples()
 
 
+@pytest.fixture(autouse=True)
+def isolate_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests from polluting workspace boq_state.db, checkpoints.db, or outputs/."""
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("BOQ_STATE_DB_PATH", str(tmp_path / "boq_state.db"))
+    monkeypatch.setenv("CHECKPOINTS_DB_PATH", str(tmp_path / "checkpoints.db"))
+    monkeypatch.setenv("OUTPUTS_DIR", str(out_dir))
+
+
 def _sample_inventory(units_detected: str = "m") -> RawCADInventory:
     return RawCADInventory(
         file_path="samples/case_01_studio.dxf",

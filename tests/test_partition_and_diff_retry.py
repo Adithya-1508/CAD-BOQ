@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 import master_graph
 import validator
@@ -109,7 +112,14 @@ def test_partition_120_elements_and_cross_footing() -> None:
     assert report.passed is True
 
 
-def test_diff_only_retry_patches_only_2_of_40_items() -> None:
+def test_diff_only_retry_patches_only_2_of_40_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("BOQ_STATE_DB_PATH", str(tmp_path / "boq_state.db"))
+    monkeypatch.setenv("CHECKPOINTS_DB_PATH", str(tmp_path / "checkpoints.db"))
+    monkeypatch.setenv("OUTPUTS_DIR", str(out_dir))
     init_rates_db()
     elements = [
         ExtractedElement(

@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import base64
 import html
 import logging
+import re
 from pathlib import Path
 
 import ezdxf
@@ -38,66 +40,109 @@ def _build_badge_and_legend_group(
     *,
     boq: BOQEstimate,
     inventory: RawCADInventory | None,
-    width: float = 1000.0,
-    height: float = 700.0,
+    panel_x: float = 746.0,
+    panel_w: float = 300.0,
 ) -> str:
-    """Build valid XML SVG <g> containing a trade color legend and BOQ_ITEM_ID badges."""
+    """Build valid XML SVG <g> containing stacked BOQ_ITEM_ID callout badges and a compact Trade Legend."""
     parts: list[str] = [
         '<g id="boq-overlay-legend-and-tags" font-family="Segoe UI, Arial, sans-serif">',
-        f'<rect x="12" y="12" width="235" height="{36 + len(TRADE_COLORS) * 18}" '
-        'rx="6" fill="#FFFFFF" fill-opacity="0.92" stroke="#1F4E78" stroke-width="1.2"/>',
-        '<text x="24" y="32" font-size="12" font-weight="bold" fill="#1F4E78">BOQ Trade Legend</text>',
     ]
-    for idx, (trade, color) in enumerate(TRADE_COLORS.items()):
-        ly = 50 + idx * 18
-        parts.append(f'<rect x="24" y="{ly - 9}" width="12" height="12" rx="2" fill="{color}"/>')
-        parts.append(f'<text x="42" y="{ly + 1}" font-size="10.5" fill="#222222">{html.escape(trade)}</text>')
 
-    # Stamp BOQ_ITEM_ID callout badges on the right margin strip so labels never collide with geometry.
-    badge_x = max(270.0, width - 310.0)
-    max_badges = min(len(boq.items), 25)
+    # Top card: BOQ Item Tags (or HITL review banner when unmapped) — dark blueprint palette
+    max_badges = min(len(boq.items), 20)
+    cur_y = 14.0
     if max_badges > 0:
         box_h = 34 + max_badges * 22
         parts.append(
-            f'<rect x="{badge_x - 8:.1f}" y="12" width="306" height="{box_h}" '
-            'rx="6" fill="#FFFFFF" fill-opacity="0.92" stroke="#37474F" stroke-width="1.1"/>'
+            f'<rect x="{panel_x:.1f}" y="{cur_y:.1f}" width="{panel_w:.1f}" height="{box_h}" '
+            'rx="6" fill="#0f172a" fill-opacity="0.96" stroke="#334155" stroke-width="1.2"/>'
         )
         parts.append(
-            f'<text x="{badge_x + 4:.1f}" y="30" font-size="11.5" font-weight="bold" fill="#1F4E78">'
+            f'<text x="{panel_x + 12:.1f}" y="{cur_y + 20:.1f}" font-size="11.5" font-weight="bold" fill="#e2e8f0">'
             f'BOQ Item Tags ({len(boq.items)} items)</text>'
         )
         for i, it in enumerate(boq.items[:max_badges]):
             color = TRADE_COLORS.get(it.category, "#546E7A")
-            by = 48 + i * 22
+            by = cur_y + 39 + i * 22
             item_tag = f"BOQ-{it.item_no:03d}"
-            label = html.escape(f"{item_tag} | {it.element_id} | {it.rate_code} ({it.quantity} {it.unit})")
+            cat_esc = html.escape(it.category)
+            label = html.escape(f"{it.element_id} | {it.rate_code} ({it.quantity} {it.unit})")
             parts.append(
-                f'<rect x="{badge_x + 2:.1f}" y="{by - 11}" width="54" height="16" rx="3" fill="{color}"/>'
+                f'<g class="boq-tag" data-item-no="{it.item_no}" data-boq-tag="{item_tag}" '
+                f'data-category="{cat_esc}" style="cursor:pointer">'
             )
             parts.append(
-                f'<text x="{badge_x + 6:.1f}" y="{by}" font-size="9" font-weight="bold" fill="#FFFFFF">{item_tag}</text>'
+                f'<rect class="boq-tag-bg" x="{panel_x + 6:.1f}" y="{by - 13:.1f}" width="{panel_w - 12:.1f}" height="20" rx="3" fill="transparent"/>'
             )
             parts.append(
-                f'<text x="{badge_x + 62:.1f}" y="{by}" font-size="9.2" fill="#212121">{label}</text>'
+                f'<rect x="{panel_x + 10:.1f}" y="{by - 11:.1f}" width="54" height="16" rx="3" fill="{color}"/>'
             )
+            parts.append(
+                f'<text x="{panel_x + 14:.1f}" y="{by:.1f}" font-size="9" font-weight="bold" fill="#FFFFFF">{item_tag}</text>'
+            )
+            parts.append(
+                f'<text x="{panel_x + 70:.1f}" y="{by:.1f}" font-size="9.5" fill="#e2e8f0">{label}</text>'
+            )
+            parts.append("</g>")
+        cur_y += box_h + 12.0
     else:
         warn = html.escape(
-            (inventory.warnings[0][:60] if (inventory and inventory.warnings) else "No BOQ items mapped (HITL review)")
+            (inventory.warnings[0][:56] if (inventory and inventory.warnings) else "No BOQ items mapped (HITL review)")
         )
         parts.append(
-            f'<rect x="{badge_x - 8:.1f}" y="12" width="306" height="52" '
-            'rx="6" fill="#FFF8E1" stroke="#F9A825" stroke-width="1.2"/>'
+            f'<rect x="{panel_x:.1f}" y="{cur_y:.1f}" width="{panel_w:.1f}" height="56" '
+            'rx="6" fill="#0f172a" stroke="#f59e0b" stroke-width="1.4"/>'
         )
         parts.append(
-            f'<text x="{badge_x + 4:.1f}" y="34" font-size="11" font-weight="bold" fill="#E65100">'
+            f'<text x="{panel_x + 12:.1f}" y="{cur_y + 23:.1f}" font-size="11.5" font-weight="bold" fill="#fcd34d">'
             'HITL REVIEW REQUIRED</text>'
         )
         parts.append(
-            f'<text x="{badge_x + 4:.1f}" y="50" font-size="9.5" fill="#4E342E">{warn}</text>'
+            f'<text x="{panel_x + 12:.1f}" y="{cur_y + 41:.1f}" font-size="9.5" fill="#e2e8f0">{warn}</text>'
         )
+        cur_y += 68.0
+
+    # Bottom compact 2-column Trade Legend card — dark blueprint palette
+    trades = list(TRADE_COLORS.items())
+    rows_n = (len(trades) + 1) // 2
+    leg_h = 34 + rows_n * 18
+    parts.append(
+        f'<rect x="{panel_x:.1f}" y="{cur_y:.1f}" width="{panel_w:.1f}" height="{leg_h}" '
+        'rx="6" fill="#0f172a" fill-opacity="0.96" stroke="#334155" stroke-width="1.2"/>'
+    )
+    parts.append(
+        f'<text x="{panel_x + 12:.1f}" y="{cur_y + 20:.1f}" font-size="11.5" font-weight="bold" fill="#e2e8f0">BOQ Trade Legend</text>'
+    )
+    for idx, (trade, color) in enumerate(trades):
+        col_i = idx % 2
+        row_i = idx // 2
+        lx = panel_x + 12 + col_i * 142
+        ly = cur_y + 39 + row_i * 18
+        parts.append(f'<rect x="{lx:.1f}" y="{ly - 9:.1f}" width="11" height="11" rx="2" fill="{color}"/>')
+        parts.append(f'<text x="{lx + 17:.1f}" y="{ly + 1:.1f}" font-size="10.2" fill="#e2e8f0">{html.escape(trade)}</text>')
 
     parts.append("</g>")
     return "\n".join(parts)
+
+
+def _extract_svg_viewbox_and_body(svg_text: str) -> tuple[str, str]:
+    """Extract inner viewBox and body from ezdxf SVGBackend output (handles 1e6 coordinate space)."""
+    vb = "0 0 1000000 707071"
+    m_vb = re.search(r'<svg[^>]*\bviewBox="([^"]+)"', svg_text)
+    if m_vb:
+        vb = m_vb.group(1)
+    if "<svg" in svg_text and "</svg>" in svg_text:
+        start_gt = svg_text.find(">", svg_text.find("<svg")) + 1
+        end_tag = svg_text.rfind("</svg>")
+        inner = svg_text[start_gt:end_tag]
+        # Upgrade pure dark-blue strokes (#0000ff) to bright cyan-blue so room outlines pop on dark CAD canvas.
+        inner = inner.replace("stroke: #0000ff;", "stroke: #38bdf8;")
+        # Boost ultra-thin line strokes slightly for crisp readability at 720px CAD panel width.
+        inner = re.sub(r"stroke-width:\s*([0-9]+);", lambda m: f"stroke-width: {max(int(m.group(1)), 2400)};", inner)
+        # Align inner canvas fill with dark blueprint palette.
+        inner = inner.replace('fill="#212830"', 'fill="#101b29"')
+        return vb, inner
+    return vb, ""
 
 
 def _render_dxf_svg(dxf_path: Path, boq: BOQEstimate, inventory: RawCADInventory | None) -> str:
@@ -107,24 +152,29 @@ def _render_dxf_svg(dxf_path: Path, boq: BOQEstimate, inventory: RawCADInventory
     Frontend(RenderContext(doc), backend).draw_layout(msp, finalize=True)
     page = layout.Page(297, 210, layout.Units.mm, margins=layout.Margins.all(10))
     svg_text = backend.get_string(page)
-    overlay_group = _build_badge_and_legend_group(boq=boq, inventory=inventory, width=1000.0, height=700.0)
-    # Wrap original SVG drawing inside a clean composite SVG so viewBox coordinates stay predictable.
-    safe_inner = svg_text
-    if "<svg" in safe_inner and "</svg>" in safe_inner:
-        start_gt = safe_inner.find(">", safe_inner.find("<svg")) + 1
-        end_tag = safe_inner.rfind("</svg>")
-        inner_body = safe_inner[start_gt:end_tag]
+    inner_vb, inner_body = _extract_svg_viewbox_and_body(svg_text)
+
+    max_badges = min(len(boq.items), 20)
+    est_panel_h = (34 + max_badges * 22 + 12 if max_badges > 0 else 68) + 34 + 5 * 18 + 28
+    canvas_h = max(620, est_panel_h)
+    overlay_group = _build_badge_and_legend_group(boq=boq, inventory=inventory, panel_x=746.0, panel_w=300.0)
+    title = html.escape(dxf_path.name)
+
+    if inner_body:
         return (
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" width="1000" height="700">\n'
-            '<rect width="1000" height="700" fill="#FAFAFA"/>\n'
-            '<g transform="translate(20, 20) scale(0.66)">\n'
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 {canvas_h}" width="1060" height="{canvas_h}">\n'
+            f'<rect width="1060" height="{canvas_h}" fill="#0F172A"/>\n'
+            f'<rect x="14" y="14" width="718" height="{canvas_h - 28}" rx="6" fill="#101B29" stroke="#2E4C6F" stroke-width="1.4"/>\n'
+            f'<text x="26" y="34" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#7DD3FC">DXF Plan: {title}</text>\n'
+            f'<svg x="22" y="42" width="702" height="{canvas_h - 64}" viewBox="{inner_vb}" preserveAspectRatio="xMidYMid meet">\n'
             f"{inner_body}\n"
-            "</g>\n"
+            "</svg>\n"
             f"{overlay_group}\n"
             "</svg>\n"
         )
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" width="1000" height="700">\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 {canvas_h}" width="1060" height="{canvas_h}">\n'
+        f'<rect width="1060" height="{canvas_h}" fill="#0F172A"/>\n'
         f"{overlay_group}\n"
         "</svg>\n"
     )
@@ -132,35 +182,52 @@ def _render_dxf_svg(dxf_path: Path, boq: BOQEstimate, inventory: RawCADInventory
 
 def _render_pdf_svg(pdf_path: Path, boq: BOQEstimate, inventory: RawCADInventory | None) -> str:
     doc = pymupdf.open(str(pdf_path))
+    img_b64 = ""
+    vec_elems: list[str] = []
     try:
         page = doc[0]
         rect = page.rect
-        pw = max(600.0, float(rect.width))
-        ph = max(420.0, float(rect.height))
+        pw = max(1.0, float(rect.width))
+        ph = max(1.0, float(rect.height))
+        # CPU-only rasterization (~135 DPI, capped to 1200 px max dimension to keep SVG lightweight).
+        scale = min(135.0 / 72.0, 1200.0 / pw, 1200.0 / ph)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+        img_b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
         drawings = page.get_drawings()
-        vec_elems: list[str] = []
         for d in drawings[:300]:
             r = d.get("rect")
             if r is None:
                 continue
+            if r.width >= pw * 0.98 and r.height >= ph * 0.98:
+                continue
             vec_elems.append(
                 f'<rect x="{r.x0:.1f}" y="{r.y0:.1f}" width="{max(1.0, r.width):.1f}" '
-                f'height="{max(1.0, r.height):.1f}" fill="none" stroke="#607D8B" stroke-width="0.8"/>'
+                f'height="{max(1.0, r.height):.1f}" fill="none" stroke="#38BDF8" stroke-opacity="0.32" stroke-width="0.9"/>'
             )
         title = html.escape(pdf_path.name)
     finally:
         doc.close()
 
-    overlay_group = _build_badge_and_legend_group(boq=boq, inventory=inventory, width=1000.0, height=700.0)
-    scale = min(650.0 / pw, 620.0 / ph)
+    max_badges = min(len(boq.items), 20)
+    est_panel_h = (34 + max_badges * 22 + 12 if max_badges > 0 else 68) + 34 + 5 * 18 + 28
+    canvas_h = max(620, est_panel_h)
+    overlay_group = _build_badge_and_legend_group(boq=boq, inventory=inventory, panel_x=746.0, panel_w=300.0)
+    image_tag = (
+        f'<image x="0" y="0" width="{pw:.1f}" height="{ph:.1f}" '
+        f'href="data:image/png;base64,{img_b64}" preserveAspectRatio="xMidYMid meet"/>\n'
+        if img_b64
+        else ""
+    )
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" width="1000" height="700">\n'
-        '<rect width="1000" height="700" fill="#FAFAFA"/>\n'
-        f'<text x="260" y="34" font-family="Segoe UI, Arial, sans-serif" font-size="12" fill="#455A64">PDF Sheet: {title}</text>\n'
-        f'<g transform="translate(20, 50) scale({scale:.4f})">\n'
-        f'<rect x="0" y="0" width="{pw:.1f}" height="{ph:.1f}" fill="#FFFFFF" stroke="#B0BEC5" stroke-width="1.2"/>\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 {canvas_h}" width="1060" height="{canvas_h}">\n'
+        f'<rect width="1060" height="{canvas_h}" fill="#0F172A"/>\n'
+        f'<rect x="14" y="14" width="718" height="{canvas_h - 28}" rx="6" fill="#101B29" stroke="#334155" stroke-width="1.4"/>\n'
+        f'<text x="26" y="34" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#7DD3FC">PDF Sheet: {title}</text>\n'
+        f'<svg x="22" y="44" width="702" height="{canvas_h - 66}" viewBox="0 0 {pw:.1f} {ph:.1f}" preserveAspectRatio="xMidYMid meet">\n'
+        f'<rect x="0" y="0" width="{pw:.1f}" height="{ph:.1f}" fill="#FFFFFF" stroke="#475569" stroke-width="1.4"/>\n'
+        f"{image_tag}"
         + "\n".join(vec_elems)
-        + "\n</g>\n"
+        + "\n</svg>\n"
         f"{overlay_group}\n"
         "</svg>\n"
     )
@@ -188,8 +255,8 @@ def render_traceability_overlay(
         else:
             overlay_group = _build_badge_and_legend_group(boq=boq, inventory=inventory)
             svg_content = (
-                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" width="1000" height="700">\n'
-                '<rect width="1000" height="700" fill="#FAFAFA"/>\n'
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 620" width="1060" height="620">\n'
+                '<rect width="1060" height="620" fill="#0F172A"/>\n'
                 f"{overlay_group}\n"
                 "</svg>\n"
             )
@@ -197,8 +264,8 @@ def render_traceability_overlay(
         logger.warning("Fallback SVG overlay used for %s: %s", src, exc)
         overlay_group = _build_badge_and_legend_group(boq=boq, inventory=inventory)
         svg_content = (
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" width="1000" height="700">\n'
-            '<rect width="1000" height="700" fill="#FAFAFA"/>\n'
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 620" width="1060" height="620">\n'
+            '<rect width="1060" height="620" fill="#0F172A"/>\n'
             f"{overlay_group}\n"
             "</svg>\n"
         )

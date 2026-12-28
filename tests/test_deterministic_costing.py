@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 import master_graph
 from boq_agent import compute_boq_from_selections
@@ -150,7 +153,14 @@ def test_composite_assembly_expansion_115mm_wall() -> None:
     assert report.passed is True
 
 
-def test_out_of_catalog_triggers_fail_fast_hitl_without_retries() -> None:
+def test_out_of_catalog_triggers_fail_fast_hitl_without_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("BOQ_STATE_DB_PATH", str(tmp_path / "boq_state.db"))
+    monkeypatch.setenv("CHECKPOINTS_DB_PATH", str(tmp_path / "checkpoints.db"))
+    monkeypatch.setenv("OUTPUTS_DIR", str(out_dir))
     init_rates_db()
     specialty_inv = _base_inventory(
         [

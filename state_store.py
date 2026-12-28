@@ -23,6 +23,7 @@ load_dotenv()
 
 DEFAULT_STATE_DB_PATH = Path(os.getenv("BOQ_STATE_DB_PATH", "boq_state.db"))
 DEFAULT_CLIENT_ID = "default"
+OVERLAY_VERSION = "2"
 
 
 def _db_file(db_path: Path | str | None = None) -> Path:
@@ -39,6 +40,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             job_id       TEXT PRIMARY KEY,
             thread_id    TEXT NOT NULL,
             client_id    TEXT NOT NULL DEFAULT 'default',
+            project_name TEXT NOT NULL DEFAULT '',
+            grand_total  REAL,
             status       TEXT NOT NULL CHECK (status IN ('queued', 'running', 'interrupted', 'completed', 'failed')),
             file_path    TEXT NOT NULL DEFAULT '',
             file_sha256  TEXT,
@@ -54,6 +57,12 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_thread ON jobs(thread_id)")
+    # Idempotent additive migration for Feature 005 on pre-existing boq_state.db files.
+    existing_job_cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "project_name" not in existing_job_cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN project_name TEXT NOT NULL DEFAULT ''")
+    if "grand_total" not in existing_job_cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN grand_total REAL")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS run_cache (
@@ -146,6 +155,10 @@ def _connect(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
         ).fetchone()
         if has_tbl is None:
             _init_schema(conn)
+        else:
+            job_cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "project_name" not in job_cols or "grand_total" not in job_cols:
+                _init_schema(conn)
         yield conn
     finally:
         conn.close()
@@ -171,6 +184,7 @@ def compute_cache_key(
     enable_wastage: bool,
     alias_revision: int,
     client_id: str = DEFAULT_CLIENT_ID,
+    overlay_version: str = OVERLAY_VERSION,
 ) -> str:
     payload = json.dumps(
         {
@@ -181,6 +195,7 @@ def compute_cache_key(
             "expand_assemblies": bool(expand_assemblies),
             "enable_wastage": bool(enable_wastage),
             "alias_revision": int(alias_revision),
+            "overlay_version": str(overlay_version),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -259,6 +274,8 @@ def upsert_job(
     file_path: str = "",
     file_sha256: str | None = None,
     rate_book_id: str = "IN-BASE-2026",
+    project_name: str = "",
+    grand_total: float | None = None,
     cache_hit: bool = False,
     next_nodes: list[str] | None = None,
     error: str | None = None,
@@ -272,24 +289,32 @@ def upsert_job(
         conn.execute(
             """
             INSERT INTO jobs
-                (job_id, thread_id, client_id, status, file_path, file_sha256,
+                (job_id, thread_id, client_id, project_name, grand_total, status, file_path, file_sha256,
                  rate_book_id, cache_hit, next_nodes, error, artifacts,
                  created_at, started_at, finished_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(job_id) DO UPDATE SET
                 status=excluded.status,
+                project_name=CASE WHEN excluded.project_name != '' THEN excluded.project_name ELSE jobs.project_name END,
+                grand_total=COALESCE(excluded.grand_total, jobs.grand_total),
+                file_path=CASE WHEN excluded.file_path != '' THEN excluded.file_path ELSE jobs.file_path END,
                 file_sha256=COALESCE(excluded.file_sha256, jobs.file_sha256),
                 cache_hit=excluded.cache_hit,
                 next_nodes=excluded.next_nodes,
                 error=excluded.error,
-                artifacts=excluded.artifacts,
+                artifacts=CASE WHEN excluded.artifacts != '{}' THEN excluded.artifacts ELSE jobs.artifacts END,
                 started_at=COALESCE(excluded.started_at, jobs.started_at),
-                finished_at=COALESCE(excluded.finished_at, jobs.finished_at)
+                finished_at=CASE
+                    WHEN excluded.status IN ('queued', 'running') THEN NULL
+                    ELSE COALESCE(excluded.finished_at, jobs.finished_at)
+                END
             """,
             (
                 job_id,
                 thread_id,
                 client_id,
+                project_name,
+                (float(grand_total) if grand_total is not None else None),
                 status,
                 file_path,
                 file_sha256,
@@ -306,31 +331,70 @@ def upsert_job(
         conn.commit()
 
 
+def _hydrate_job_row(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["cache_hit"] = bool(d["cache_hit"])
+    d["next_nodes"] = json.loads(d.get("next_nodes") or "[]")
+    d["artifacts"] = json.loads(d.get("artifacts") or "{}")
+    d["filename"] = Path(d.get("file_path") or "").name if d.get("file_path") else ""
+    d.setdefault("project_name", "")
+    d.setdefault("grand_total", None)
+    return d
+
+
 def get_job(job_id: str, db_path: Path | str | None = None) -> dict[str, Any] | None:
     with _connect(db_path) as conn:
         row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
     if row is None:
         return None
-    d = dict(row)
-    d["cache_hit"] = bool(d["cache_hit"])
-    d["next_nodes"] = json.loads(d.get("next_nodes") or "[]")
-    d["artifacts"] = json.loads(d.get("artifacts") or "{}")
-    return d
+    return _hydrate_job_row(row)
 
 
-def list_jobs(limit: int = 50, db_path: Path | str | None = None) -> list[dict[str, Any]]:
+def find_job_by_thread(
+    thread_id: str,
+    *,
+    statuses: tuple[str, ...] | None = None,
+    db_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Return the most recent persisted job row for a LangGraph thread_id."""
+    with _connect(db_path) as conn:
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            row = conn.execute(
+                f"SELECT * FROM jobs WHERE thread_id = ? AND status IN ({placeholders}) ORDER BY created_at DESC LIMIT 1",
+                (thread_id, *statuses),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+    if row is None:
+        return None
+    return _hydrate_job_row(row)
+
+
+def supersede_thread_interrupted_jobs(
+    thread_id: str,
+    keep_job_id: str,
+    db_path: Path | str | None = None,
+) -> int:
+    """Remove stale duplicate interrupted rows for a thread when updating keep_job_id in place."""
+    with _connect(db_path) as conn:
+        cur = conn.execute(
+            "DELETE FROM jobs WHERE thread_id = ? AND job_id != ? AND status = 'interrupted'",
+            (thread_id, keep_job_id),
+        )
+        conn.commit()
+        return int(cur.rowcount)
+
+
+def list_jobs(limit: int = 25, db_path: Path | str | None = None) -> list[dict[str, Any]]:
     with _connect(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (max(1, int(limit)),)
+            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (max(1, min(int(limit), 100)),)
         ).fetchall()
-    out: list[dict[str, Any]] = []
-    for r in rows:
-        d = dict(r)
-        d["cache_hit"] = bool(d["cache_hit"])
-        d["next_nodes"] = json.loads(d.get("next_nodes") or "[]")
-        d["artifacts"] = json.loads(d.get("artifacts") or "{}")
-        out.append(d)
-    return out
+    return [_hydrate_job_row(r) for r in rows]
 
 
 # --- Corrections, Layer Aliases & Atomic alias_revision Counter ---

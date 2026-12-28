@@ -207,6 +207,9 @@ def test_svg_overlay_dxf_pdf_and_hitl_empty_draft(tmp_path: Path) -> None:
     assert "BOQ-001" in dxf_text
     assert "W-001" in dxf_text
     assert TRADE_COLORS["wall"] in dxf_text
+    # Dark blueprint theme panels (#0f172a fill, #334155 border, #e2e8f0 text)
+    assert 'fill="#0f172a" fill-opacity="0.96" stroke="#334155"' in dxf_text
+    assert 'fill="#e2e8f0"' in dxf_text
 
     pdf_svg = render_traceability_overlay(
         file_path="samples/case_04_scanned_plan.pdf",
@@ -219,6 +222,8 @@ def test_svg_overlay_dxf_pdf_and_hitl_empty_draft(tmp_path: Path) -> None:
     root_pdf = ET.fromstring(pdf_text)
     assert root_pdf.tag.endswith("svg")
     assert "PDF Sheet:" in pdf_text
+    assert 'href="data:image/png;base64,' in pdf_text
+    assert 'fill="#0f172a" fill-opacity="0.96" stroke="#334155"' in pdf_text
     assert "BOQ-001" in pdf_text
     assert TRADE_COLORS["door"] in pdf_text
 

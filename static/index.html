@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CAD-to-BOQ · HITL SVG Workbench</title>
+  <link rel="stylesheet" href="/ui/styles.css?v=5.2" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">BOQ</div>
+      <div>
+        <div class="brand-title">CAD-to-BOQ Workbench</div>
+        <div class="brand-sub">Local-First · Zero-VRAM UI · GTX 1650 Safe</div>
+      </div>
+    </div>
+
+    <div class="health-chips" id="healthChips">
+      <span class="chip" id="chipModel">model: —</span>
+      <span class="chip" id="chipVram">VRAM: —</span>
+      <span class="chip" id="chipQueue">queue: 0</span>
+      <span class="chip" id="chipAliasRev">alias rev: 0</span>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-secondary" id="btnOpenAliases">Firm Aliases</button>
+      <a class="btn btn-ghost" href="/parse/playground" target="_blank" rel="noopener">LangServe</a>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- Left Sidebar: Upload + Job Queue/History -->
+    <aside class="sidebar">
+      <section class="panel upload-panel">
+        <h2 class="panel-title">Upload Blueprint</h2>
+        <form id="uploadForm">
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Drop CAD or PDF blueprint">
+            <input type="file" id="fileInput" accept=".dxf,.dwg,.pdf" hidden />
+            <div class="dropzone-label" id="dropzoneLabel">Drop .dxf, .dwg, or .pdf here</div>
+            <div class="dropzone-hint" id="dropzoneHint">or click to browse local workstation</div>
+          </div>
+
+          <label class="field">
+            <span>Project Name</span>
+            <input type="text" id="projectNameInput" value="Uploaded CAD Project" required />
+          </label>
+
+          <div class="field-row">
+            <label class="field">
+              <span>Client ID</span>
+              <input type="text" id="clientIdInput" value="default" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Rate Book</span>
+            <select id="rateBookSelect"></select>
+            <span class="field-meta" id="rateBookMeta"></span>
+          </label>
+
+          <div class="toggle-group">
+            <label class="toggle">
+              <input type="checkbox" id="expandAssembliesChk" />
+              <span>Expand assemblies</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="enableWastageChk" />
+              <span>Enable wastage</span>
+            </label>
+          </div>
+
+          <button type="submit" class="btn btn-primary btn-block" id="btnSubmitJob">
+            Generate BOQ
+          </button>
+        </form>
+
+        <div class="inline-alert hidden" id="uploadError" role="alert"></div>
+      </section>
+
+      <section class="panel jobs-panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Job Queue &amp; History</h2>
+          <button type="button" class="btn btn-mini" id="btnRefreshJobs" title="Refresh jobs">Refresh</button>
+        </div>
+        <div class="jobs-list" id="jobsList">
+          <div class="empty-state">No jobs yet. Upload a blueprint to begin.</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Split Stage: Telemetry + SVG Viewport + BOQ Table -->
+    <main class="main-stage">
+      <section class="telemetry-bar" id="telemetryBar">
+        <div class="telemetry-metrics">
+          <div class="metric">
+            <span class="metric-label">Status</span>
+            <span class="metric-value" id="telStatus">Idle</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Rate Book</span>
+            <span class="metric-value" id="telRateBook">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Partitions</span>
+            <span class="metric-value" id="telPartitions">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Fallback Used</span>
+            <span class="metric-value" id="telFallback">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Retries</span>
+            <span class="metric-value" id="telRetries">—</span>
+          </div>
+        </div>
+
+        <div class="telemetry-actions">
+          <button type="button" class="btn btn-warning hidden" id="btnOpenHitl">Resolve HITL</button>
+          <a class="btn btn-mini disabled" id="dlXlsx" download>Excel .xlsx</a>
+          <a class="btn btn-mini disabled" id="dlCsv" download>CSV</a>
+          <a class="btn btn-mini disabled" id="dlJson" download>JSON</a>
+          <a class="btn btn-mini disabled" id="dlSvg" download>SVG</a>
+        </div>
+      </section>
+
+      <!-- Upper Pane: Interactive SVG Overlay Viewport -->
+      <section class="svg-section">
+        <div class="svg-toolbar">
+          <div class="trade-chips" id="tradeChips"></div>
+          <div class="zoom-controls">
+            <button type="button" class="btn btn-mini" id="btnZoomOut" title="Zoom out">−</button>
+            <span class="zoom-readout" id="zoomReadout">100%</span>
+            <button type="button" class="btn btn-mini" id="btnZoomIn" title="Zoom in">+</button>
+            <button type="button" class="btn btn-mini" id="btnZoomFit" title="Fit drawing">Fit</button>
+          </div>
+        </div>
+
+        <div class="svg-viewport" id="svgViewport">
+          <div class="svg-stage" id="svgStage">
+            <div class="svg-placeholder" id="svgPlaceholder">
+              Select a job or upload a CAD/PDF blueprint to inspect the SVG traceability overlay.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Lower Pane: Detailed BOQ Table -->
+      <section class="boq-section">
+        <div class="boq-header">
+          <h2 class="panel-title">Detailed Bill of Quantities</h2>
+          <span class="boq-subtitle" id="boqSubtitle"></span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="boq-table" id="boqTable">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Element</th>
+                <th>Rate Code</th>
+                <th class="col-desc">Description</th>
+                <th>Category</th>
+                <th class="num">Qty</th>
+                <th class="num">Wastage</th>
+                <th>Unit</th>
+                <th class="num">Unit Rate (₹)</th>
+                <th class="num">GST %</th>
+                <th class="num">Total (₹)</th>
+                <th class="col-source">Source Note</th>
+              </tr>
+            </thead>
+            <tbody id="boqTableBody">
+              <tr>
+                <td colspan="12" class="table-empty">No BOQ line items loaded.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="totals-strip" id="totalsStrip">
+          <div class="total-item">
+            <span>Subtotal</span>
+            <strong id="totSubtotal">₹0.00</strong>
+          </div>
+          <div class="total-item">
+            <span id="totContLabel">Contingency</span>
+            <strong id="totContingency">₹0.00</strong>
+          </div>
+          <div class="total-item">
+            <span id="totGstLabel">GST</span>
+            <strong id="totGst">₹0.00</strong>
+          </div>
+          <div class="total-item grand">
+            <span>Grand Total</span>
+            <strong id="totGrand">₹0.00</strong>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Guided HITL Resolution Drawer + Backdrop -->
+  <div class="drawer-backdrop hidden" id="hitlBackdrop"></div>
+  <aside class="drawer hidden" id="hitlDrawer" aria-label="HITL Resolution Drawer">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title">HITL Review Required</div>
+        <div class="drawer-sub" id="hitlDrawerSub"></div>
+      </div>
+      <button type="button" class="btn btn-mini" id="btnCloseHitl">Close</button>
+    </div>
+    <div class="drawer-body" id="hitlDrawerBody"></div>
+  </aside>
+
+  <!-- Firm Layer Aliases Modal -->
+  <div class="modal-backdrop hidden" id="aliasModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="aliasModalTitle">
+      <div class="modal-head">
+        <div>
+          <h3 id="aliasModalTitle">Firm Layer Aliases</h3>
+          <div class="modal-sub" id="aliasModalSub"></div>
+        </div>
+        <button type="button" class="btn btn-mini" id="btnCloseAliases">Close</button>
+      </div>
+      <div class="modal-body" id="aliasModalBody"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/ui/app.js?v=5.2"></script>
+</body>
+</html>

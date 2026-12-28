@@ -326,3 +326,107 @@ def test_sha256_cache_hit_miss_force_refresh_and_alias_invalidation(
                 assert calls["count"] == 5
     finally:
         master_graph._MASTER_GRAPH = old_graph
+
+
+def test_finalize_skips_cache_when_unvalidated_or_unresolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_db, _ckpt_db, _out_dir = _isolate_env(tmp_path, monkeypatch)
+    boq = _make_boq("IN-BASE-2026")
+    inv = _make_inv("m")
+    file_path = "samples/case_01_studio.dxf"
+
+    # 1. Bypassed HITL approve (validation_report.passed=False) MUST NOT pollute run_cache.
+    master_graph._run_finalize_node(
+        {
+            "thread_id": "nocache-failed-val",
+            "client_id": "default",
+            "file_path": file_path,
+            "raw_inventory": inv.model_dump(),
+            "boq_draft": boq.model_dump(),
+            "validation_report": {"passed": False, "issues": [{"code": "SCALE_UNKNOWN_REVIEW"}]},
+            "unresolved_elements": [],
+            "requires_human_approval": False,
+            "expand_assemblies": False,
+            "enable_wastage": False,
+            "retry_count": 0,
+        }
+    )
+    # 2. Unresolved elements present MUST NOT pollute run_cache.
+    master_graph._run_finalize_node(
+        {
+            "thread_id": "nocache-unresolved",
+            "client_id": "default",
+            "file_path": file_path,
+            "raw_inventory": inv.model_dump(),
+            "boq_draft": boq.model_dump(),
+            "validation_report": {"passed": True, "issues": []},
+            "unresolved_elements": ["CH-001"],
+            "requires_human_approval": False,
+            "expand_assemblies": False,
+            "enable_wastage": False,
+            "retry_count": 0,
+        }
+    )
+    with state_store._connect(state_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM run_cache").fetchone()[0]
+    assert count == 0
+
+    # 3. Clean approved run with passed=True and unresolved=[] IS cached.
+    master_graph._run_finalize_node(
+        {
+            "thread_id": "cache-ok-approved",
+            "client_id": "default",
+            "file_path": file_path,
+            "raw_inventory": inv.model_dump(),
+            "boq_draft": boq.model_dump(),
+            "validation_report": {"passed": True, "issues": []},
+            "unresolved_elements": [],
+            "requires_human_approval": False,
+            "expand_assemblies": False,
+            "enable_wastage": False,
+            "retry_count": 0,
+        }
+    )
+    with state_store._connect(state_db) as conn:
+        count_after = conn.execute("SELECT COUNT(*) FROM run_cache").fetchone()[0]
+    assert count_after == 1
+    assert state_store.OVERLAY_VERSION == "2"
+    k_v1 = state_store.compute_cache_key(
+        file_sha256="abc", rate_book_id="IN-BASE-2026", rate_book_version="1.0.0",
+        expand_assemblies=False, enable_wastage=False, alias_revision=0, overlay_version="1",
+    )
+    k_v2 = state_store.compute_cache_key(
+        file_sha256="abc", rate_book_id="IN-BASE-2026", rate_book_version="1.0.0",
+        expand_assemblies=False, enable_wastage=False, alias_revision=0,
+    )
+    assert k_v1 != k_v2
+
+
+def test_supersede_interrupted_jobs_and_find_by_thread(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    state_store.init_state_store(db_path)
+    now = time.time()
+    state_store.upsert_job(
+        job_id="j-old-int",
+        thread_id="th-dup",
+        status="interrupted",
+        created_at=now - 20,
+        next_nodes=["human_approval"],
+        db_path=db_path,
+    )
+    state_store.upsert_job(
+        job_id="j-new-int",
+        thread_id="th-dup",
+        status="interrupted",
+        created_at=now - 10,
+        next_nodes=["human_approval"],
+        db_path=db_path,
+    )
+    found = state_store.find_job_by_thread("th-dup", statuses=("interrupted",), db_path=db_path)
+    assert found is not None and found["job_id"] == "j-new-int"
+
+    removed = state_store.supersede_thread_interrupted_jobs("th-dup", "j-new-int", db_path=db_path)
+    assert removed == 1
+    assert state_store.get_job("j-old-int", db_path=db_path) is None
+    assert state_store.get_job("j-new-int", db_path=db_path) is not None

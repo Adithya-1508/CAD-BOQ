@@ -355,8 +355,19 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         "svg": str(svg_path),
     }
 
-    # Cache ONLY approved runs keyed on file bytes + rate book version + flags + alias_revision.
-    if file_sha and not bool(state.get("force_math_fault_once", False)):
+    # Cache ONLY fully approved, validated BOQs with zero unresolved elements.
+    vrep = state.get("validation_report")
+    validation_ok = isinstance(vrep, dict) and vrep.get("passed") is True
+    unresolved = state.get("unresolved_elements") or []
+    can_cache = (
+        bool(file_sha)
+        and not bool(state.get("force_math_fault_once", False))
+        and validation_ok
+        and not unresolved
+        and bool(boq.items)
+        and not bool(state.get("requires_human_approval", False))
+    )
+    if can_cache:
         try:
             book = get_rate_book(boq.rate_book_id)
             if book is not None:

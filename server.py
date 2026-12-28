@@ -24,29 +24,39 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from langchain_core.runnables import RunnableLambda
 from langserve import add_routes
 
 from gpu_guard import get_vram_snapshot, gpu_guard
 from intake_chain import DWGConversionError, convert_dwg_to_dxf_cpu, intake_chain
 from master_graph import close_master_graph, get_master_graph, resume_boq_workflow, run_boq_workflow
-from rates_db import DEFAULT_RATE_BOOK_ID, get_rate_book, init_rates_db, list_rate_books
+from rates_db import (
+    DEFAULT_RATE_BOOK_ID,
+    get_all_rates,
+    get_rate_book,
+    init_rates_db,
+    list_rate_books,
+    search_rate_catalog_fts,
+)
 from schemas import GenerateBOQRequest, IntakeRequest, LayerAlias, RawCADInventory, ResumeBOQRequest
 from state_store import (
     add_layer_alias,
     compute_cache_key,
     compute_file_sha256,
     deactivate_layer_alias,
+    find_job_by_thread,
     get_alias_revision,
     get_cached_run,
     get_job as get_persisted_job,
     init_state_store,
     list_corrections,
+    list_jobs,
     list_layer_aliases,
     upsert_job,
 )
@@ -95,10 +105,19 @@ async def lifespan(fastapi_app: FastAPI):
 
 app = FastAPI(
     title="CAD-to-BOQ Extraction & Audit Engine",
-    version="1.1.0",
-    description="Local-first GTX 1650 (4GB VRAM) CAD-to-BOQ engine built with LangChain, Deep Agents, LangGraph, LangSmith, and LangServe.",
+    version="1.2.0",
+    description="Local-first GTX 1650 (4GB VRAM) CAD-to-BOQ engine built with LangChain, Deep Agents, LangGraph, LangSmith, LangServe, and zero-build HITL SVG Workbench UI.",
     lifespan=lifespan,
 )
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/ui", StaticFiles(directory=str(STATIC_DIR), html=True), name="ui")
+
+
+@app.get("/", include_in_schema=False)
+async def root_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/ui", status_code=307)
 
 
 def _guarded_intake_sync(req: IntakeRequest | dict[str, Any]) -> RawCADInventory:
@@ -129,9 +148,16 @@ add_routes(
 def _format_job_response(rec) -> dict[str, Any]:
     payload = rec.result or {}
     state = payload.get("state") or {}
+    boq_draft = state.get("boq_draft")
+    grand_total = boq_draft.get("grand_total") if isinstance(boq_draft, dict) else None
     return {
         "job_id": rec.job_id,
         "thread_id": rec.thread_id,
+        "client_id": rec.client_id,
+        "project_name": rec.project_name or state.get("project_name", ""),
+        "filename": Path(rec.file_path).name if rec.file_path else "",
+        "rate_book_id": rec.rate_book_id or state.get("rate_book_id", DEFAULT_RATE_BOOK_ID),
+        "grand_total": grand_total,
         "status": rec.status,
         "next": rec.next_nodes,
         "error": rec.error,
@@ -146,8 +172,9 @@ def _format_job_response(rec) -> dict[str, Any]:
         "partitions": state.get("partitions", []),
         "unresolved_elements": state.get("unresolved_elements", []),
         "catalog_miss_hints": state.get("catalog_miss_hints", {}),
+        "raw_inventory": state.get("raw_inventory"),
         "validation_report": state.get("validation_report"),
-        "boq_draft": state.get("boq_draft"),
+        "boq_draft": boq_draft,
         "cache_hit": bool(rec.cache_hit or state.get("cache_hit", False)),
         "file_sha256": rec.file_sha256 or state.get("file_sha256", ""),
         "output_artifacts": state.get("output_artifacts", {}),
@@ -217,10 +244,13 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             saved_json = json.loads(Path(cached["boq_json_path"]).read_text(encoding="utf-8"))
             job_id = str(uuid.uuid4())[:12]
             now_ts = time.time()
+            boq_data = saved_json.get("boq") or {}
             upsert_job(
                 job_id=job_id,
                 thread_id=cached["thread_id"],
                 client_id=req.client_id,
+                project_name=req.project_name or str(saved_json.get("project_name") or ""),
+                grand_total=boq_data.get("grand_total"),
                 status="completed",
                 file_path=str(target),
                 file_sha256=file_sha,
@@ -234,13 +264,21 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             return {
                 "job_id": job_id,
                 "thread_id": cached["thread_id"],
+                "client_id": req.client_id,
+                "project_name": req.project_name or str(saved_json.get("project_name") or ""),
+                "filename": target.name,
+                "rate_book_id": req.rate_book_id,
+                "grand_total": boq_data.get("grand_total"),
                 "status": "completed",
                 "next": [],
                 "cache_hit": True,
                 "file_sha256": file_sha,
                 "final_status": saved_json.get("final_status", "approved"),
                 "retry_count": saved_json.get("retry_count", 0),
-                "boq_draft": saved_json.get("boq"),
+                "agent_fallback_used": saved_json.get("agent_fallback_used", False),
+                "agent_steps": saved_json.get("agent_steps", 0),
+                "partition_telemetry": saved_json.get("partition_telemetry", []),
+                "boq_draft": boq_data,
                 "validation_report": saved_json.get("validation_report"),
                 "output_artifacts": cached["artifacts"],
                 "overlay_artifacts": {"svg": cached["artifacts"]["svg"]} if "svg" in cached["artifacts"] else {},
@@ -272,6 +310,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
         file_path=str(target),
         file_sha256=file_sha,
         rate_book_id=req.rate_book_id,
+        project_name=req.project_name,
         client_id=req.client_id,
     )
     if req.wait:
@@ -289,6 +328,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
 async def generate_boq_upload(
     file: UploadFile = File(...),
     project_name: str = Form("Uploaded CAD Project"),
+    client_id: str = Form("default"),
     rate_book_id: str = Form(DEFAULT_RATE_BOOK_ID),
     expand_assemblies: bool = Form(False),
     enable_wastage: bool = Form(False),
@@ -325,6 +365,7 @@ async def generate_boq_upload(
     req = GenerateBOQRequest(
         file_path=str(target_path),
         project_name=project_name,
+        client_id=client_id.strip() or "default",
         rate_book_id=rate_book_id,
         expand_assemblies=expand_assemblies,
         enable_wastage=enable_wastage,
@@ -345,10 +386,35 @@ async def resume_boq(req: ResumeBOQRequest) -> dict[str, Any]:
             detail=f"Thread '{req.thread_id}' is not paused at human_approval (next={list(snap.next)}).",
         )
 
+    existing_job_id = gpu_guard.thread_to_job.get(req.thread_id)
+    if existing_job_id is None:
+        persisted = find_job_by_thread(req.thread_id, statuses=("interrupted",)) or find_job_by_thread(
+            req.thread_id
+        )
+        if persisted is not None:
+            existing_job_id = persisted["job_id"]
+    if existing_job_id is not None:
+        in_mem = gpu_guard.jobs.get(existing_job_id)
+        if in_mem is not None and in_mem.status in {"queued", "running"}:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Thread '{req.thread_id}' is already resuming (job_id={existing_job_id}, status={in_mem.status}).",
+            )
+
     async def _resume() -> dict[str, Any]:
         return await asyncio.to_thread(resume_boq_workflow, req.thread_id, req.decision)
 
-    rec, fut = await gpu_guard.submit(thread_id=req.thread_id, coro_factory=_resume)
+    prev_vals = snap.values or {}
+    rec, fut = await gpu_guard.submit(
+        thread_id=req.thread_id,
+        coro_factory=_resume,
+        job_id=existing_job_id,
+        file_path=str(prev_vals.get("file_path") or ""),
+        file_sha256=str(prev_vals.get("file_sha256") or "") or None,
+        rate_book_id=str(prev_vals.get("rate_book_id") or DEFAULT_RATE_BOOK_ID),
+        project_name=str(prev_vals.get("project_name") or ""),
+        client_id=str(prev_vals.get("client_id") or "default"),
+    )
     if req.wait:
         completed = await fut
         return _format_job_response(completed)
@@ -359,6 +425,27 @@ async def resume_boq(req: ResumeBOQRequest) -> dict[str, Any]:
     }
 
 
+@app.get("/jobs")
+async def list_jobs_route(limit: int = Query(default=25, ge=1, le=100)) -> dict[str, Any]:
+    rows = list_jobs(limit=limit)
+    summaries = [
+        {
+            "job_id": r["job_id"],
+            "thread_id": r["thread_id"],
+            "client_id": r.get("client_id", "default"),
+            "project_name": r.get("project_name", ""),
+            "filename": r.get("filename", ""),
+            "status": r["status"],
+            "rate_book_id": r.get("rate_book_id", DEFAULT_RATE_BOOK_ID),
+            "grand_total": r.get("grand_total"),
+            "cache_hit": bool(r.get("cache_hit", False)),
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+    return {"jobs": summaries}
+
+
 @app.get("/jobs/{job_id}")
 async def get_job(job_id: str) -> dict[str, Any]:
     rec = gpu_guard.jobs.get(job_id)
@@ -367,17 +454,173 @@ async def get_job(job_id: str) -> dict[str, Any]:
     persisted = get_persisted_job(job_id)
     if persisted is None:
         raise HTTPException(status_code=404, detail=f"Unknown job_id: {job_id}")
+
+    # Enrich persisted metadata from cached JSON or LangGraph checkpoint when available.
+    boq_draft = None
+    validation_report = None
+    raw_inventory = None
+    unresolved_elements: list[str] = []
+    catalog_miss_hints: dict[str, list[dict[str, Any]]] = {}
+    partitions: list[dict[str, Any]] = []
+    partition_telemetry: list[dict[str, Any]] = []
+    retry_count: int | None = None
+    agent_fallback_used: bool | None = None
+    final_status: str | None = None
+
+    artifacts = persisted["artifacts"]
+    if "json" in artifacts:
+        jp = Path(artifacts["json"])
+        if jp.exists():
+            try:
+                saved = json.loads(jp.read_text(encoding="utf-8"))
+                boq_draft = saved.get("boq")
+                validation_report = saved.get("validation_report")
+                retry_count = saved.get("retry_count")
+                agent_fallback_used = saved.get("agent_fallback_used")
+                partition_telemetry = saved.get("partition_telemetry", [])
+                final_status = saved.get("final_status")
+            except OSError:
+                pass
+    if boq_draft is None or raw_inventory is None:
+        try:
+            snap = get_master_graph().get_state({"configurable": {"thread_id": persisted["thread_id"]}})
+            if snap.values:
+                boq_draft = boq_draft or snap.values.get("boq_draft")
+                validation_report = validation_report or snap.values.get("validation_report")
+                raw_inventory = snap.values.get("raw_inventory")
+                unresolved_elements = snap.values.get("unresolved_elements", [])
+                catalog_miss_hints = snap.values.get("catalog_miss_hints", {})
+                partitions = snap.values.get("partitions", [])
+                partition_telemetry = partition_telemetry or snap.values.get("partition_telemetry", [])
+                retry_count = snap.values.get("retry_count") if retry_count is None else retry_count
+                if agent_fallback_used is None:
+                    agent_fallback_used = snap.values.get("agent_fallback_used")
+                final_status = final_status or snap.values.get("final_status")
+        except Exception:
+            pass
+
     return {
         "job_id": persisted["job_id"],
         "thread_id": persisted["thread_id"],
+        "client_id": persisted.get("client_id", "default"),
+        "project_name": persisted.get("project_name", ""),
+        "filename": persisted.get("filename", ""),
+        "rate_book_id": persisted.get("rate_book_id", DEFAULT_RATE_BOOK_ID),
+        "grand_total": persisted.get("grand_total")
+        if persisted.get("grand_total") is not None
+        else (boq_draft.get("grand_total") if isinstance(boq_draft, dict) else None),
         "status": persisted["status"],
         "next": persisted["next_nodes"],
         "error": persisted["error"],
+        "final_status": final_status,
+        "retry_count": retry_count,
+        "agent_fallback_used": agent_fallback_used,
+        "partitions": partitions,
+        "partition_telemetry": partition_telemetry,
+        "unresolved_elements": unresolved_elements,
+        "catalog_miss_hints": catalog_miss_hints,
+        "raw_inventory": raw_inventory,
+        "validation_report": validation_report,
+        "boq_draft": boq_draft,
         "cache_hit": persisted["cache_hit"],
         "file_sha256": persisted["file_sha256"],
-        "output_artifacts": persisted["artifacts"],
-        "overlay_artifacts": {"svg": persisted["artifacts"]["svg"]} if "svg" in persisted["artifacts"] else {},
+        "output_artifacts": artifacts,
+        "overlay_artifacts": {"svg": artifacts["svg"]} if "svg" in artifacts else {},
     }
+
+
+@app.get("/jobs/{job_id}/artifacts/{kind}")
+async def download_job_artifact(
+    job_id: str,
+    kind: Literal["xlsx", "csv", "json", "svg"],
+) -> FileResponse:
+    media_map = {
+        "json": "application/json",
+        "csv": "text/csv",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "svg": "image/svg+xml",
+    }
+    raw_path: str | None = None
+    rec = gpu_guard.jobs.get(job_id)
+    if rec is not None:
+        state = (rec.result or {}).get("state") or {}
+        combined = {
+            **(state.get("overlay_artifacts") or {}),
+            **(state.get("output_artifacts") or {}),
+        }
+        raw_path = combined.get(kind)
+    if raw_path is None:
+        persisted = get_persisted_job(job_id)
+        if persisted is None:
+            raise HTTPException(status_code=404, detail=f"Unknown job_id: {job_id}")
+        raw_path = (persisted.get("artifacts") or {}).get(kind)
+    if not raw_path:
+        raise HTTPException(status_code=404, detail=f"Artifact '{kind}' not available yet for job '{job_id}'.")
+
+    out_dir = Path(os.getenv("OUTPUTS_DIR", "outputs")).resolve()
+    candidate = Path(raw_path).resolve()
+    if not candidate.is_relative_to(out_dir):
+        raise HTTPException(status_code=400, detail="Invalid artifact path.")
+    if not candidate.exists():
+        raise HTTPException(status_code=404, detail=f"Artifact file '{kind}' missing on disk for job '{job_id}'.")
+    return FileResponse(path=str(candidate), media_type=media_map[kind], filename=candidate.name)
+
+
+@app.get("/rates/search")
+async def search_rates_route(
+    q: str = Query(default=""),
+    rate_book_id: str = Query(default=DEFAULT_RATE_BOOK_ID),
+    category: str = Query(default=""),
+    unit: str = Query(default=""),
+    limit: int = Query(default=8, ge=1, le=25),
+) -> dict[str, Any]:
+    if get_rate_book(rate_book_id) is None:
+        available = [b["rate_book_id"] for b in list_rate_books()]
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown rate_book_id '{rate_book_id}'. Available: {available}",
+        )
+    query_clean = q.strip()
+    cat_clean = category.strip()
+    unit_clean = unit.strip() or None
+    if not query_clean:
+        rows = get_all_rates(rate_book_id=rate_book_id)
+        if cat_clean:
+            rows = [r for r in rows if str(r.get("category", "")).lower() == cat_clean.lower()]
+        if unit_clean:
+            rows = [r for r in rows if str(r.get("unit", "")).lower() == unit_clean.lower()]
+        results = rows[:limit]
+    else:
+        results = search_rate_catalog_fts(
+            query_clean,
+            category=cat_clean,
+            unit=unit_clean,
+            rate_book_id=rate_book_id,
+            limit=limit,
+            min_relevance=0.0,
+        )
+    return {
+        "rate_book_id": rate_book_id,
+        "query": query_clean,
+        "results": results,
+    }
+
+
+@app.get("/aliases")
+async def get_aliases_route(client_id: str = "default") -> dict[str, Any]:
+    return {
+        "client_id": client_id,
+        "alias_revision": get_alias_revision(),
+        "aliases": list_layer_aliases(client_id=client_id, active_only=True),
+    }
+
+
+@app.delete("/aliases/{alias_id}")
+async def delete_alias_route(alias_id: int) -> dict[str, Any]:
+    changed, rev = deactivate_layer_alias(alias_id)
+    if not changed:
+        raise HTTPException(status_code=404, detail=f"Active layer alias {alias_id} not found.")
+    return {"alias_id": alias_id, "deactivated": True, "alias_revision": rev}
 
 
 @app.get("/artifacts/{thread_id}/{kind}")

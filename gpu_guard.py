@@ -130,6 +130,7 @@ class JobRecord:
     file_path: str = ""
     file_sha256: str | None = None
     rate_book_id: str = "IN-BASE-2026"
+    project_name: str = ""
     cache_hit: bool = False
     client_id: str = "default"
 
@@ -192,11 +193,18 @@ class GPUGuard:
             from state_store import upsert_job
 
             state = (rec.result or {}).get("state") or {}
-            artifacts = state.get("output_artifacts") or state.get("overlay_artifacts") or {}
+            artifacts = {
+                **(state.get("overlay_artifacts") or {}),
+                **(state.get("output_artifacts") or {}),
+            }
+            boq_draft = state.get("boq_draft") or {}
+            grand_total = boq_draft.get("grand_total") if isinstance(boq_draft, dict) else None
             upsert_job(
                 job_id=rec.job_id,
                 thread_id=rec.thread_id,
                 client_id=rec.client_id,
+                project_name=rec.project_name or str(state.get("project_name") or ""),
+                grand_total=grand_total,
                 status=rec.status,
                 file_path=rec.file_path,
                 file_sha256=rec.file_sha256 or state.get("file_sha256"),
@@ -217,27 +225,71 @@ class GPUGuard:
         thread_id: str,
         coro_factory: Callable[[], Awaitable[dict[str, Any]]],
         *,
+        job_id: str | None = None,
         file_path: str = "",
         file_sha256: str | None = None,
         rate_book_id: str = "IN-BASE-2026",
+        project_name: str = "",
         client_id: str = "default",
     ) -> tuple[JobRecord, asyncio.Future[JobRecord]]:
         await self.start()
         assert self._queue is not None
         loop = asyncio.get_running_loop()
-        job_id = str(uuid.uuid4())[:12]
-        record = JobRecord(
-            job_id=job_id,
-            thread_id=thread_id,
-            status="queued",
-            file_path=file_path,
-            file_sha256=file_sha256,
-            rate_book_id=rate_book_id,
-            client_id=client_id,
-        )
-        self.jobs[job_id] = record
-        self.thread_to_job[thread_id] = job_id
+        target_job_id = job_id or str(uuid.uuid4())[:12]
+        existing = self.jobs.get(target_job_id)
+        if existing is not None:
+            existing.status = "queued"
+            existing.error = None
+            existing.next_nodes = []
+            existing.finished_at = None
+            if file_path:
+                existing.file_path = file_path
+            if file_sha256:
+                existing.file_sha256 = file_sha256
+            if rate_book_id:
+                existing.rate_book_id = rate_book_id
+            if project_name:
+                existing.project_name = project_name
+            if client_id:
+                existing.client_id = client_id
+            record = existing
+        else:
+            created_at = time.time()
+            if job_id is not None:
+                try:
+                    from state_store import get_job
+
+                    persisted = get_job(target_job_id)
+                    if persisted is not None:
+                        created_at = float(persisted["created_at"])
+                        file_path = file_path or persisted.get("file_path", "")
+                        file_sha256 = file_sha256 or persisted.get("file_sha256")
+                        rate_book_id = rate_book_id or persisted.get("rate_book_id", "IN-BASE-2026")
+                        project_name = project_name or persisted.get("project_name", "")
+                        client_id = client_id or persisted.get("client_id", "default")
+                except Exception as exc:  # pragma: no cover - defensive persistence guard
+                    logger.debug("Existing job lookup skipped for %s: %s", target_job_id, exc)
+            record = JobRecord(
+                job_id=target_job_id,
+                thread_id=thread_id,
+                status="queued",
+                created_at=created_at,
+                file_path=file_path,
+                file_sha256=file_sha256,
+                rate_book_id=rate_book_id,
+                project_name=project_name,
+                client_id=client_id,
+            )
+            self.jobs[target_job_id] = record
+        self.thread_to_job[thread_id] = target_job_id
         self._persist_job(record)
+        if job_id is not None:
+            try:
+                from state_store import supersede_thread_interrupted_jobs
+
+                supersede_thread_interrupted_jobs(thread_id, target_job_id)
+            except Exception as exc:  # pragma: no cover - defensive persistence guard
+                logger.debug("Supersede interrupted rows skipped for %s: %s", thread_id, exc)
         fut: asyncio.Future[JobRecord] = loop.create_future()
         await self._queue.put(_QueueItem(record=record, coro_factory=coro_factory, future=fut))
         return record, fut
