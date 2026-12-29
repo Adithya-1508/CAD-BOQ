@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -59,6 +60,7 @@ from state_store import (
     list_corrections,
     list_jobs,
     list_layer_aliases,
+    reconcile_orphaned_jobs,
     upsert_job,
 )
 
@@ -88,6 +90,12 @@ async def lifespan(fastapi_app: FastAPI):
     os.environ.setdefault("CHECKPOINTER_TYPE", "sqlite")
     init_rates_db()
     init_state_store()
+    reconciled = reconcile_orphaned_jobs()
+    if reconciled > 0:
+        logger.warning("Reconciled %d orphaned queued/running job(s) to failed on startup.", reconciled)
+    removed_uploads = await asyncio.to_thread(cleanup_stale_uploads)
+    if removed_uploads > 0:
+        logger.info("Cleaned up %d stale upload entry(ies) exceeding TTL.", removed_uploads)
     get_master_graph()
     await gpu_guard.start()
     _rebuild_langserve_models(fastapi_app)
@@ -121,6 +129,112 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/ui", StaticFiles(directory=str(STATIC_DIR), html=True), name="ui")
 
 UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB async streaming chunks
+_ASCII_DXF_GROUP0_MARKERS = frozenset(
+    {"SECTION", "HEADER", "CLASSES", "TABLES", "BLOCKS", "ENTITIES", "OBJECTS", "EOF"}
+)
+
+
+def _get_allowed_roots() -> list[Path]:
+    """Return resolved directory roots permitted for /generate-boq file_path."""
+    candidates: list[Path] = [
+        (Path(__file__).resolve().parent / "samples").resolve(),
+        Path("samples").resolve(),
+        Path(os.getenv("UPLOADS_DIR", "uploads")).resolve(),
+    ]
+    extra = os.getenv("BOQ_ALLOWED_ROOTS", "")
+    for item in extra.split(","):
+        cleaned = item.strip()
+        if cleaned:
+            candidates.append(Path(cleaned).resolve())
+    deduped: list[Path] = []
+    for root in candidates:
+        if root not in deduped:
+            deduped.append(root)
+    return deduped
+
+
+def _validate_blueprint_path(raw_path: str) -> Path:
+    """Validate file_path against allowed roots BEFORE checking existence (HTTP 403 out-of-root)."""
+    candidate = Path(raw_path).resolve()
+    allowed_roots = _get_allowed_roots()
+    if not any(candidate.is_relative_to(root) for root in allowed_roots):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: file_path is outside allowed blueprint roots.",
+        )
+    if not candidate.exists() or not candidate.is_file():
+        raise HTTPException(status_code=404, detail=f"Blueprint file not found: {raw_path}")
+    return candidate
+
+
+def _validate_upload_magic(path: Path, suffix: str) -> None:
+    """Validate magic bytes / header signature for .pdf, .dwg, and .dxf uploads."""
+    with path.open("rb") as fh:
+        head = fh.read(4096)
+
+    if suffix == ".pdf":
+        if not head.startswith(b"%PDF-"):
+            raise HTTPException(status_code=400, detail="Invalid or spoofed .pdf file header (expected %PDF-).")
+        return
+
+    if suffix == ".dwg":
+        if not head.startswith(b"AC10"):
+            raise HTTPException(status_code=400, detail="Invalid or spoofed .dwg file header (expected AC10).")
+        return
+
+    if suffix == ".dxf":
+        if head.startswith(b"AutoCAD Binary DXF\r\n\x1a\x00"):
+            return
+        if b"\x00" in head:
+            raise HTTPException(status_code=400, detail="Invalid or spoofed .dxf file header (unexpected binary data).")
+        try:
+            text = head.decode("utf-8")
+        except UnicodeDecodeError:
+            text = head.decode("latin-1", errors="ignore")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            if lines[0] == "0" and lines[1].upper() in _ASCII_DXF_GROUP0_MARKERS:
+                return
+            if lines[0] == "999":
+                for idx in range(2, len(lines) - 1):
+                    if lines[idx] == "0" and lines[idx + 1].upper() in _ASCII_DXF_GROUP0_MARKERS:
+                        return
+        raise HTTPException(status_code=400, detail="Invalid or spoofed .dxf file header.")
+
+
+def cleanup_stale_uploads(
+    uploads_dir: Path | str | None = None,
+    max_age_hours: float | None = None,
+) -> int:
+    """Remove stale upload files and conv_* directories older than UPLOAD_TTL_HOURS."""
+    root = Path(uploads_dir or os.getenv("UPLOADS_DIR", "uploads"))
+    if max_age_hours is None:
+        raw_ttl = os.getenv("UPLOAD_TTL_HOURS", "24")
+        try:
+            ttl_hours = float(raw_ttl)
+        except ValueError:
+            ttl_hours = 24.0
+    else:
+        ttl_hours = float(max_age_hours)
+
+    if ttl_hours <= 0 or not root.exists():
+        return 0
+
+    cutoff = time.time() - ttl_hours * 3600.0
+    removed = 0
+    for entry in list(root.iterdir()):
+        try:
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink(missing_ok=True)
+                removed += 1
+            elif entry.is_dir() and entry.name.startswith("conv_"):
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _get_max_upload_bytes() -> int:
@@ -259,9 +373,7 @@ async def get_rate_books() -> dict[str, Any]:
 
 @app.post("/generate-boq")
 async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
-    target = Path(req.file_path)
-    if not target.exists():
-        raise HTTPException(status_code=404, detail=f"Blueprint file not found: {req.file_path}")
+    target = _validate_blueprint_path(req.file_path)
     book = get_rate_book(req.rate_book_id)
     if book is None:
         available = [b["rate_book_id"] for b in list_rate_books()]
@@ -269,6 +381,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             status_code=400,
             detail=f"Unknown rate_book_id '{req.rate_book_id}'. Available: {available}",
         )
+    canonical_rb = str(book["rate_book_id"])
     effective_currency = (req.currency or book["currency"]).strip().upper()
     book_currency = str(book["currency"]).strip().upper()
     if effective_currency != book_currency:
@@ -276,7 +389,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             status_code=400,
             detail=(
                 f"Currency mismatch: requested '{effective_currency}' but rate book "
-                f"'{req.rate_book_id}' is denominated in '{book_currency}'. "
+                f"'{canonical_rb}' is denominated in '{book_currency}'. "
                 "FX conversion is not supported."
             ),
         )
@@ -287,7 +400,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
         alias_rev = get_alias_revision()
         cache_key = compute_cache_key(
             file_sha256=file_sha,
-            rate_book_id=req.rate_book_id,
+            rate_book_id=canonical_rb,
             rate_book_version=book["version"],
             expand_assemblies=req.expand_assemblies,
             enable_wastage=req.enable_wastage,
@@ -314,7 +427,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
                 status="completed",
                 file_path=str(target),
                 file_sha256=file_sha,
-                rate_book_id=req.rate_book_id,
+                rate_book_id=canonical_rb,
                 cache_hit=True,
                 artifacts=cached["artifacts"],
                 created_at=now_ts,
@@ -327,7 +440,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
                 "client_id": req.client_id,
                 "project_name": req.project_name or str(saved_json.get("project_name") or ""),
                 "filename": target.name,
-                "rate_book_id": req.rate_book_id,
+                "rate_book_id": canonical_rb,
                 "grand_total": boq_data.get("grand_total"),
                 "status": "completed",
                 "next": [],
@@ -344,7 +457,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
                 "overlay_artifacts": {"svg": cached["artifacts"]["svg"]} if "svg" in cached["artifacts"] else {},
             }
 
-    thread_id = f"boq-{uuid.uuid4().hex[:10]}"
+    thread_id = f"boq-{uuid.uuid4().hex}"
 
     async def _run() -> dict[str, Any]:
         return await asyncio.to_thread(
@@ -356,7 +469,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             run_vision=req.run_vision,
             force_math_fault_once=req.force_math_fault_once,
             skip_llm_audit=req.skip_llm_audit,
-            rate_book_id=req.rate_book_id,
+            rate_book_id=canonical_rb,
             expand_assemblies=req.expand_assemblies,
             enable_wastage=req.enable_wastage,
             partition_max_items=req.partition_max_items,
@@ -369,7 +482,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
         coro_factory=_run,
         file_path=str(target),
         file_sha256=file_sha,
-        rate_book_id=req.rate_book_id,
+        rate_book_id=canonical_rb,
         project_name=req.project_name,
         client_id=req.client_id,
     )
@@ -428,6 +541,7 @@ async def generate_boq_upload(
             append_mode = True
         if not append_mode:
             await asyncio.to_thread(_write_chunk, saved_path, b"", False)
+        await asyncio.to_thread(_validate_upload_magic, saved_path, suffix)
     except HTTPException:
         saved_path.unlink(missing_ok=True)
         raise
@@ -441,7 +555,7 @@ async def generate_boq_upload(
     if suffix == ".dwg":
         try:
             out_dir = uploads_dir / f"conv_{uuid.uuid4().hex[:8]}"
-            target_path = convert_dwg_to_dxf_cpu(saved_path, out_dir)
+            target_path = await asyncio.to_thread(convert_dwg_to_dxf_cpu, saved_path, out_dir)
         except DWGConversionError as exc:
             return JSONResponse(
                 status_code=422,
@@ -477,12 +591,13 @@ async def resume_boq(req: ResumeBOQRequest) -> dict[str, Any]:
         )
 
     existing_job_id = gpu_guard.thread_to_job.get(req.thread_id)
+    persisted_job = None
     if existing_job_id is None:
-        persisted = find_job_by_thread(req.thread_id, statuses=("interrupted",)) or find_job_by_thread(
+        persisted_job = find_job_by_thread(req.thread_id, statuses=("interrupted",)) or find_job_by_thread(
             req.thread_id
         )
-        if persisted is not None:
-            existing_job_id = persisted["job_id"]
+        if persisted_job is not None:
+            existing_job_id = persisted_job["job_id"]
     if existing_job_id is not None:
         in_mem = gpu_guard.jobs.get(existing_job_id)
         if in_mem is not None and in_mem.status in {"queued", "running"}:
@@ -490,21 +605,35 @@ async def resume_boq(req: ResumeBOQRequest) -> dict[str, Any]:
                 status_code=409,
                 detail=f"Thread '{req.thread_id}' is already resuming (job_id={existing_job_id}, status={in_mem.status}).",
             )
+    if persisted_job is not None and persisted_job.get("status") in {"queued", "running"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Thread '{req.thread_id}' is already resuming (job_id={persisted_job['job_id']}, status={persisted_job['status']}).",
+        )
+    if not gpu_guard.try_claim_resume(req.thread_id):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Thread '{req.thread_id}' is already resuming.",
+        )
 
     async def _resume() -> dict[str, Any]:
         return await asyncio.to_thread(resume_boq_workflow, req.thread_id, req.decision)
 
     prev_vals = snap.values or {}
-    rec, fut = await gpu_guard.submit(
-        thread_id=req.thread_id,
-        coro_factory=_resume,
-        job_id=existing_job_id,
-        file_path=str(prev_vals.get("file_path") or ""),
-        file_sha256=str(prev_vals.get("file_sha256") or "") or None,
-        rate_book_id=str(prev_vals.get("rate_book_id") or DEFAULT_RATE_BOOK_ID),
-        project_name=str(prev_vals.get("project_name") or ""),
-        client_id=str(prev_vals.get("client_id") or "default"),
-    )
+    try:
+        rec, fut = await gpu_guard.submit(
+            thread_id=req.thread_id,
+            coro_factory=_resume,
+            job_id=existing_job_id,
+            file_path=str(prev_vals.get("file_path") or ""),
+            file_sha256=str(prev_vals.get("file_sha256") or "") or None,
+            rate_book_id=str(prev_vals.get("rate_book_id") or DEFAULT_RATE_BOOK_ID),
+            project_name=str(prev_vals.get("project_name") or ""),
+            client_id=str(prev_vals.get("client_id") or "default"),
+        )
+    except Exception:
+        gpu_guard.release_resume(req.thread_id)
+        raise
     if req.wait:
         completed = await fut
         return _format_job_response(completed)
@@ -665,17 +794,19 @@ async def search_rates_route(
     include_provisional: bool = Query(default=False),
     limit: int = Query(default=8, ge=1, le=25),
 ) -> dict[str, Any]:
-    if get_rate_book(rate_book_id) is None:
+    book = get_rate_book(rate_book_id)
+    if book is None:
         available = [b["rate_book_id"] for b in list_rate_books()]
         raise HTTPException(
             status_code=400,
             detail=f"Unknown rate_book_id '{rate_book_id}'. Available: {available}",
         )
+    canonical_rb = str(book["rate_book_id"])
     query_clean = q.strip()
     cat_clean = category.strip()
     unit_clean = unit.strip() or None
     if not query_clean:
-        rows = get_all_rates(rate_book_id=rate_book_id)
+        rows = get_all_rates(rate_book_id=canonical_rb)
         if cat_clean:
             rows = [r for r in rows if str(r.get("category", "")).lower() == cat_clean.lower()]
         if unit_clean:
@@ -686,12 +817,12 @@ async def search_rates_route(
             query_clean,
             category=cat_clean,
             unit=unit_clean,
-            rate_book_id=rate_book_id,
+            rate_book_id=canonical_rb,
             limit=limit,
             min_relevance=0.0,
         )
     if include_provisional:
-        prov_rows = list_provisional_rates(unit=unit_clean, rate_book_id=rate_book_id)
+        prov_rows = list_provisional_rates(unit=unit_clean, rate_book_id=canonical_rb)
         if query_clean:
             ql = query_clean.lower()
             matched_prov = [
@@ -709,7 +840,7 @@ async def search_rates_route(
                 results.append(p)
                 existing_codes.add(p["rate_code"].upper())
     return {
-        "rate_book_id": rate_book_id,
+        "rate_book_id": canonical_rb,
         "query": query_clean,
         "include_provisional": include_provisional,
         "results": results,

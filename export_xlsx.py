@@ -9,6 +9,8 @@ Tabs:
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -367,5 +369,17 @@ def build_boq_workbook(
         ws_audit.append(["ExecutionLog", "-", "info", _safe_excel_text(log_line)])
     _autofit_columns(ws_audit, min_width=14)
 
-    wb.save(target)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.stem}_",
+        suffix=".tmp.xlsx",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        wb.save(tmp_path)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return target

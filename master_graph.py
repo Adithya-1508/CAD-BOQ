@@ -571,7 +571,8 @@ def run_boq_workflow(
         )
 
     graph = get_master_graph()
-    tid = thread_id or f"boq-{uuid.uuid4().hex[:10]}"
+    canonical_rb = str(book["rate_book_id"])
+    tid = thread_id or f"boq-{uuid.uuid4().hex}"
     config = {"configurable": {"thread_id": tid}}
     initial_state: BOQWorkflowState = {
         "thread_id": tid,
@@ -584,7 +585,7 @@ def run_boq_workflow(
         "run_vision": run_vision,
         "force_math_fault_once": force_math_fault_once,
         "skip_llm_audit": skip_llm_audit,
-        "rate_book_id": rate_book_id,
+        "rate_book_id": canonical_rb,
         "expand_assemblies": expand_assemblies,
         "enable_wastage": enable_wastage,
         "partition_max_items": partition_max_items,

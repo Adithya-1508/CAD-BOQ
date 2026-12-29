@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+import httpx
 from dotenv import load_dotenv
 from langchain_ollama import ChatOllama
 
@@ -102,8 +103,14 @@ def build_chat_ollama(
     num_ctx: int | None = None,
     num_batch: int | None = None,
     model: str | None = None,
+    timeout_sec: float | None = None,
 ) -> ChatOllama:
     """Create a GTX 1650-safe ChatOllama instance pinned to a single model."""
+    kwargs: dict[str, Any] = {}
+    if timeout_sec is not None and timeout_sec > 0:
+        kwargs["client_kwargs"] = {
+            "timeout": httpx.Timeout(connect=10.0, read=float(timeout_sec), write=30.0, pool=10.0)
+        }
     return ChatOllama(
         model=model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
         base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
@@ -113,6 +120,7 @@ def build_chat_ollama(
             num_batch if num_batch is not None else int(os.getenv("OLLAMA_NUM_BATCH", "128"))
         ),
         keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "5m"),
+        **kwargs,
     )
 
 
@@ -152,6 +160,18 @@ class GPUGuard:
         self._loop: asyncio.AbstractEventLoop | None = None
         self.jobs: dict[str, JobRecord] = {}
         self.thread_to_job: dict[str, str] = {}
+        self.active_resumes: set[str] = set()
+
+    def try_claim_resume(self, thread_id: str) -> bool:
+        """Synchronously claim a thread_id for /resume-boq to prevent concurrent double-resumes."""
+        if thread_id in self.active_resumes:
+            return False
+        self.active_resumes.add(thread_id)
+        return True
+
+    def release_resume(self, thread_id: str) -> None:
+        """Release a previously claimed resume lock for thread_id."""
+        self.active_resumes.discard(thread_id)
 
     def _ensure_loop_primitives(self) -> None:
         loop = asyncio.get_running_loop()
@@ -200,9 +220,11 @@ class GPUGuard:
                     pending.record.status = "failed"
                     pending.record.error = "RuntimeError: GPUGuard stopped before job execution."
                     pending.record.finished_at = time.time()
+                    self.release_resume(pending.record.thread_id)
                     if not pending.future.done():
                         pending.future.set_result(pending.record)
                 self._queue.task_done()
+        self.active_resumes.clear()
         self._worker_task = None
         logger.info("GPUGuard single-worker stopped.")
 
@@ -358,6 +380,7 @@ class GPUGuard:
                 rec.error = f"{type(exc).__name__}: {exc}"
             finally:
                 rec.finished_at = time.time()
+                self.release_resume(rec.thread_id)
                 self._persist_job(rec)
                 flush_cuda_cache(stage=f"job_done:{rec.job_id}")
                 if not item.future.done():

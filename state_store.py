@@ -410,6 +410,33 @@ def list_jobs(limit: int = 25, db_path: Path | str | None = None) -> list[dict[s
     return [_hydrate_job_row(r) for r in rows]
 
 
+def reconcile_orphaned_jobs(
+    db_path: Path | str | None = None,
+    *,
+    reason: str = "JobRecoveryError: Server restarted before job completed.",
+) -> int:
+    """Mark crash-orphaned queued/running jobs as failed on server startup (preserves interrupted/completed)."""
+    now_ts = datetime.now(timezone.utc).timestamp()
+    with _connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'failed',
+                    error = COALESCE(error, ?),
+                    finished_at = COALESCE(finished_at, ?)
+                WHERE status IN ('queued', 'running')
+                """,
+                (reason, now_ts),
+            )
+            conn.commit()
+            return int(cur.rowcount)
+        except Exception:
+            conn.rollback()
+            raise
+
+
 # --- Corrections, Layer Aliases & Atomic alias_revision Counter ---
 
 

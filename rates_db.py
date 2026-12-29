@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -24,6 +25,7 @@ from pydantic import ValidationError
 from schemas import RateImportReport, RateImportRow
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = Path(os.getenv("RATES_DB_PATH", "rates.db"))
 DEFAULT_JSON_PATH = Path(os.getenv("RATES_JSON_PATH", "rates_fallback.json"))
@@ -31,6 +33,33 @@ DEFAULT_CURRENCY = os.getenv("DEFAULT_CURRENCY", "INR")
 DEFAULT_RATE_BOOK_ID = "IN-BASE-2026"
 MIN_FTS_RELEVANCE = 0.05
 MIGRATION_VERSION = "001_fts5_assemblies_ratebooks"
+
+
+def _normalize_rate_book_id(rate_book_id: str | None) -> str:
+    val = (rate_book_id or DEFAULT_RATE_BOOK_ID).strip().upper()
+    return val or DEFAULT_RATE_BOOK_ID
+
+
+def _annotate_ambiguous(
+    winner: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    context: str,
+) -> dict[str, Any]:
+    """Attach explicit ambiguity metadata + warning when multiple candidates tie or match."""
+    if len(candidates) <= 1:
+        return winner
+    codes = [str(c["rate_code"]) for c in candidates]
+    warn_msg = (
+        f"AMBIGUOUS_RATE_MATCH: {context} matched {len(codes)} candidates {codes}; "
+        f"deterministically selected '{codes[0]}'."
+    )
+    logger.warning(warn_msg)
+    return {
+        **winner,
+        "ambiguous": True,
+        "ambiguity_warning": warn_msg,
+        "candidate_rate_codes": codes,
+    }
 
 _FTS_STOP_WORDS = {
     "with", "and", "the", "for", "incl", "from", "into", "over", "each", "per",
@@ -751,9 +780,20 @@ def init_rates_db(
                     "SELECT 1 FROM schema_migrations WHERE version=?", (MIGRATION_VERSION,)
                 ).fetchone()
                 if mig_ok is not None:
-                    rb_cnt = chk.execute("SELECT COUNT(*) FROM rate_books").fetchone()[0]
-                    r_cnt = chk.execute("SELECT COUNT(*) FROM material_rates_v2").fetchone()[0]
-                    a_cnt = chk.execute("SELECT COUNT(*) FROM rate_assemblies").fetchone()[0]
+                    seed_book_ids = tuple(b["rate_book_id"] for b in SEED_RATE_BOOKS)
+                    ph = ",".join("?" for _ in seed_book_ids)
+                    rb_cnt = chk.execute(
+                        f"SELECT COUNT(*) FROM rate_books WHERE rate_book_id IN ({ph})",
+                        seed_book_ids,
+                    ).fetchone()[0]
+                    r_cnt = chk.execute(
+                        f"SELECT COUNT(*) FROM material_rates_v2 WHERE rate_book_id IN ({ph})",
+                        seed_book_ids,
+                    ).fetchone()[0]
+                    a_cnt = chk.execute(
+                        f"SELECT COUNT(*) FROM rate_assemblies WHERE rate_book_id IN ({ph})",
+                        seed_book_ids,
+                    ).fetchone()[0]
                     if (
                         rb_cnt >= len(SEED_RATE_BOOKS)
                         and r_cnt >= len(SEED_RATES) * len(SEED_RATE_BOOKS)
@@ -773,23 +813,115 @@ def init_rates_db(
         conn.execute("PRAGMA foreign_keys = ON")
         _ensure_schema_and_migrate(conn)
 
+        rb_sql = (
+            """
+            INSERT INTO rate_books
+                (rate_book_id, region, tier, version, currency, gst_mode, default_gst_pct, wastage_enabled, effective_date, is_default)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rate_book_id) DO UPDATE SET
+                region=excluded.region,
+                tier=excluded.tier,
+                version=excluded.version,
+                currency=excluded.currency,
+                gst_mode=excluded.gst_mode,
+                default_gst_pct=excluded.default_gst_pct,
+                wastage_enabled=excluded.wastage_enabled,
+                effective_date=excluded.effective_date,
+                is_default=excluded.is_default
+            """
+            if force_reseed
+            else """
+            INSERT OR IGNORE INTO rate_books
+                (rate_book_id, region, tier, version, currency, gst_mode, default_gst_pct, wastage_enabled, effective_date, is_default)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        )
+        mr_sql = (
+            """
+            INSERT INTO material_rates_v2
+                (rate_book_id, rate_code, category, subtype, description, keywords, unit, unit_rate, gst_pct, wastage_pct, currency, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rate_book_id, rate_code) DO UPDATE SET
+                category=excluded.category,
+                subtype=excluded.subtype,
+                description=excluded.description,
+                keywords=excluded.keywords,
+                unit=excluded.unit,
+                unit_rate=excluded.unit_rate,
+                gst_pct=excluded.gst_pct,
+                wastage_pct=excluded.wastage_pct,
+                currency=excluded.currency,
+                updated_at=excluded.updated_at
+            """
+            if force_reseed
+            else """
+            INSERT OR IGNORE INTO material_rates_v2
+                (rate_book_id, rate_code, category, subtype, description, keywords, unit, unit_rate, gst_pct, wastage_pct, currency, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        )
+        asm_sql = (
+            """
+            INSERT INTO rate_assemblies
+                (assembly_code, rate_book_id, category, subtype, description, base_unit)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rate_book_id, assembly_code) DO UPDATE SET
+                category=excluded.category,
+                subtype=excluded.subtype,
+                description=excluded.description,
+                base_unit=excluded.base_unit
+            """
+            if force_reseed
+            else """
+            INSERT OR IGNORE INTO rate_assemblies
+                (assembly_code, rate_book_id, category, subtype, description, base_unit)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """
+        )
+        mem_sql = (
+            """
+            INSERT INTO rate_assembly_members
+                (rate_book_id, assembly_code, child_rate_code, qty_multiplier, unit_override, notes)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rate_book_id, assembly_code, child_rate_code) DO UPDATE SET
+                qty_multiplier=excluded.qty_multiplier,
+                unit_override=excluded.unit_override,
+                notes=excluded.notes
+            """
+            if force_reseed
+            else """
+            INSERT OR IGNORE INTO rate_assembly_members
+                (rate_book_id, assembly_code, child_rate_code, qty_multiplier, unit_override, notes)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """
+        )
+        prov_sql = (
+            """
+            INSERT INTO provisional_rates
+                (rate_code, category, subtype, description, keywords, unit, unit_rate, wastage_pct, gst_pct, currency)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rate_code) DO UPDATE SET
+                category=excluded.category,
+                subtype=excluded.subtype,
+                description=excluded.description,
+                keywords=excluded.keywords,
+                unit=excluded.unit,
+                unit_rate=excluded.unit_rate,
+                wastage_pct=excluded.wastage_pct,
+                gst_pct=excluded.gst_pct,
+                currency=excluded.currency
+            """
+            if force_reseed
+            else """
+            INSERT OR IGNORE INTO provisional_rates
+                (rate_code, category, subtype, description, keywords, unit, unit_rate, wastage_pct, gst_pct, currency)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        )
+
         for book in SEED_RATE_BOOKS:
             conn.execute(
-                """
-                INSERT INTO rate_books
-                    (rate_book_id, region, tier, version, currency, gst_mode, default_gst_pct, wastage_enabled, effective_date, is_default)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(rate_book_id) DO UPDATE SET
-                    region=excluded.region,
-                    tier=excluded.tier,
-                    version=excluded.version,
-                    currency=excluded.currency,
-                    gst_mode=excluded.gst_mode,
-                    default_gst_pct=excluded.default_gst_pct,
-                    wastage_enabled=excluded.wastage_enabled,
-                    effective_date=excluded.effective_date,
-                    is_default=excluded.is_default
-                """,
+                rb_sql,
                 (
                     book["rate_book_id"],
                     book["region"],
@@ -811,22 +943,7 @@ def init_rates_db(
             for row in SEED_RATES:
                 gst_pct = float(row["slab_gst_pct"]) if use_slabs else float(book["default_gst_pct"])
                 conn.execute(
-                    """
-                    INSERT INTO material_rates_v2
-                        (rate_book_id, rate_code, category, subtype, description, keywords, unit, unit_rate, gst_pct, wastage_pct, currency, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(rate_book_id, rate_code) DO UPDATE SET
-                        category=excluded.category,
-                        subtype=excluded.subtype,
-                        description=excluded.description,
-                        keywords=excluded.keywords,
-                        unit=excluded.unit,
-                        unit_rate=excluded.unit_rate,
-                        gst_pct=excluded.gst_pct,
-                        wastage_pct=excluded.wastage_pct,
-                        currency=excluded.currency,
-                        updated_at=excluded.updated_at
-                    """,
+                    mr_sql,
                     (
                         rb_id,
                         row["rate_code"],
@@ -845,16 +962,7 @@ def init_rates_db(
 
             for asm in SEED_ASSEMBLIES:
                 conn.execute(
-                    """
-                    INSERT INTO rate_assemblies
-                        (assembly_code, rate_book_id, category, subtype, description, base_unit)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(rate_book_id, assembly_code) DO UPDATE SET
-                        category=excluded.category,
-                        subtype=excluded.subtype,
-                        description=excluded.description,
-                        base_unit=excluded.base_unit
-                    """,
+                    asm_sql,
                     (
                         asm["assembly_code"],
                         rb_id,
@@ -866,15 +974,7 @@ def init_rates_db(
                 )
                 for mem in asm["members"]:
                     conn.execute(
-                        """
-                        INSERT INTO rate_assembly_members
-                            (rate_book_id, assembly_code, child_rate_code, qty_multiplier, unit_override, notes)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(rate_book_id, assembly_code, child_rate_code) DO UPDATE SET
-                            qty_multiplier=excluded.qty_multiplier,
-                            unit_override=excluded.unit_override,
-                            notes=excluded.notes
-                        """,
+                        mem_sql,
                         (
                             rb_id,
                             asm["assembly_code"],
@@ -888,21 +988,7 @@ def init_rates_db(
         # Seed isolated provisional_rates table (Option A2 — never mixed into material_rates_v2 / FTS).
         for prow in SEED_PROVISIONAL_RATES:
             conn.execute(
-                """
-                INSERT INTO provisional_rates
-                    (rate_code, category, subtype, description, keywords, unit, unit_rate, wastage_pct, gst_pct, currency)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(rate_code) DO UPDATE SET
-                    category=excluded.category,
-                    subtype=excluded.subtype,
-                    description=excluded.description,
-                    keywords=excluded.keywords,
-                    unit=excluded.unit,
-                    unit_rate=excluded.unit_rate,
-                    wastage_pct=excluded.wastage_pct,
-                    gst_pct=excluded.gst_pct,
-                    currency=excluded.currency
-                """,
+                prov_sql,
                 (
                     prow["rate_code"],
                     prow["category"],
@@ -982,15 +1068,16 @@ def list_rate_books(db_path: Path | str | None = None) -> list[dict[str, Any]]:
 
 
 def get_rate_book(rate_book_id: str, db_path: Path | str | None = None) -> dict[str, Any] | None:
+    rb_id = _normalize_rate_book_id(rate_book_id)
     with _connect(db_path) as conn:
         row = conn.execute(
             """
             SELECT rate_book_id, region, tier, version, currency, gst_mode,
                    default_gst_pct, wastage_enabled, effective_date, is_default
             FROM rate_books
-            WHERE UPPER(rate_book_id) = UPPER(?)
+            WHERE UPPER(rate_book_id) = ?
             """,
-            (rate_book_id.strip(),),
+            (rb_id,),
         ).fetchone()
     if row is None:
         return None
@@ -1005,6 +1092,7 @@ def get_all_rates(
     *,
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> list[dict[str, Any]]:
+    rb_id = _normalize_rate_book_id(rate_book_id)
     with _connect(db_path) as conn:
         rows = conn.execute(
             """
@@ -1014,7 +1102,7 @@ def get_all_rates(
             WHERE rate_book_id = ?
             ORDER BY category, rate_code
             """,
-            (rate_book_id,),
+            (rb_id,),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -1026,6 +1114,7 @@ def list_provisional_rates(
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> list[dict[str, Any]]:
     """Return unit-compatible provisional allowance rates (HITL overrides only, isolated from IN-BASE-2026)."""
+    rb_id = _normalize_rate_book_id(rate_book_id)
     rows: list[dict[str, Any]] = []
     try:
         with _connect(db_path) as conn:
@@ -1052,7 +1141,7 @@ def list_provisional_rates(
             for r in SEED_PROVISIONAL_RATES
             if (not unit or r["unit"].lower() == unit.strip().lower())
         ]
-    return [{**r, "rate_book_id": rate_book_id, "is_provisional": True} for r in rows]
+    return [{**r, "rate_book_id": rb_id, "is_provisional": True} for r in rows]
 
 
 def get_provisional_rate_by_code(
@@ -1061,8 +1150,9 @@ def get_provisional_rate_by_code(
     *,
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> dict[str, Any] | None:
+    rb_id = _normalize_rate_book_id(rate_book_id)
     target = rate_code.strip().upper()
-    for row in list_provisional_rates(db_path=db_path, rate_book_id=rate_book_id):
+    for row in list_provisional_rates(db_path=db_path, rate_book_id=rb_id):
         if row["rate_code"].upper() == target:
             return row
     return None
@@ -1075,6 +1165,7 @@ def get_rate_by_code(
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
     include_provisional: bool = False,
 ) -> dict[str, Any] | None:
+    rb_id = _normalize_rate_book_id(rate_book_id)
     with _connect(db_path) as conn:
         row = conn.execute(
             """
@@ -1083,12 +1174,12 @@ def get_rate_by_code(
             FROM material_rates_v2
             WHERE rate_book_id = ? AND UPPER(rate_code) = UPPER(?)
             """,
-            (rate_book_id, rate_code.strip()),
+            (rb_id, rate_code.strip()),
         ).fetchone()
     if row:
         return dict(row)
     if include_provisional:
-        return get_provisional_rate_by_code(rate_code, db_path=db_path, rate_book_id=rate_book_id)
+        return get_provisional_rate_by_code(rate_code, db_path=db_path, rate_book_id=rb_id)
     return None
 
 
@@ -1098,6 +1189,7 @@ def get_assembly(
     *,
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> dict[str, Any] | None:
+    rb_id = _normalize_rate_book_id(rate_book_id)
     with _connect(db_path) as conn:
         header = conn.execute(
             """
@@ -1105,7 +1197,7 @@ def get_assembly(
             FROM rate_assemblies
             WHERE rate_book_id = ? AND UPPER(assembly_code) = UPPER(?)
             """,
-            (rate_book_id, assembly_code.strip()),
+            (rb_id, assembly_code.strip()),
         ).fetchone()
         if header is None:
             return None
@@ -1120,7 +1212,7 @@ def get_assembly(
             WHERE m.rate_book_id = ? AND m.assembly_code = ?
             ORDER BY m.rowid ASC
             """,
-            (rate_book_id, header["assembly_code"]),
+            (rb_id, header["assembly_code"]),
         ).fetchall()
     return {**dict(header), "members": [dict(m) for m in members]}
 
@@ -1134,8 +1226,9 @@ def find_assembly_for_element(
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
     db_path: Path | str | None = None,
 ) -> dict[str, Any] | None:
+    rb_id = _normalize_rate_book_id(rate_book_id)
     if assembly_hint:
-        exact = get_assembly(assembly_hint, db_path, rate_book_id=rate_book_id)
+        exact = get_assembly(assembly_hint, db_path, rate_book_id=rb_id)
         if exact is not None:
             return exact
     with _connect(db_path) as conn:
@@ -1147,13 +1240,14 @@ def find_assembly_for_element(
               AND LOWER(category) = LOWER(?)
               AND LOWER(subtype) = LOWER(?)
               AND LOWER(base_unit) = LOWER(?)
+            ORDER BY assembly_code ASC
             LIMIT 1
             """,
-            (rate_book_id, category.strip(), subtype.strip(), unit.strip()),
+            (rb_id, category.strip(), subtype.strip(), unit.strip()),
         ).fetchone()
     if row is None:
         return None
-    return get_assembly(row["assembly_code"], db_path, rate_book_id=rate_book_id)
+    return get_assembly(row["assembly_code"], db_path, rate_book_id=rb_id)
 
 
 def search_rate_catalog_fts(
@@ -1167,6 +1261,7 @@ def search_rate_catalog_fts(
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """BM25-ranked SQLite FTS5 catalog search with sanitization & overlap gating."""
+    rb_id = _normalize_rate_book_id(rate_book_id)
     fts_expr, query_tokens = _sanitize_fts_query(query)
     if not fts_expr:
         return []
@@ -1180,7 +1275,7 @@ def search_rate_catalog_fts(
         WHERE material_rates_fts MATCH ?
           AND r.rate_book_id = ?
     """
-    params: list[Any] = [fts_expr, rate_book_id]
+    params: list[Any] = [fts_expr, rb_id]
     if category:
         sql += " AND LOWER(r.category) = LOWER(?)"
         params.append(category.strip())
@@ -1225,11 +1320,12 @@ def get_catalog_hints(
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Return closest candidate hints (best-effort) for HITL CATALOG_MISS_REVIEW inspection."""
+    rb_id = _normalize_rate_book_id(rate_book_id)
     hints = search_rate_catalog_fts(
         f"{category} {subtype}",
         category="",
         unit=None,
-        rate_book_id=rate_book_id,
+        rate_book_id=rb_id,
         limit=limit,
         min_relevance=0.0,
         db_path=db_path,
@@ -1244,7 +1340,7 @@ def get_catalog_hints(
             WHERE rate_book_id = ? AND (LOWER(category) = LOWER(?) OR (? IS NOT NULL AND LOWER(unit) = LOWER(?)))
             ORDER BY rate_code LIMIT ?
             """,
-            (rate_book_id, category.strip(), unit, unit or "", limit),
+            (rb_id, category.strip(), unit, unit or "", limit),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -1257,35 +1353,45 @@ def find_exact_rate(
     *,
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> dict[str, Any] | None:
-    """Return an exact (category, subtype, [unit]) DB hit, or None."""
+    """Return an exact (category, subtype, [unit]) DB hit with deterministic tie-break metadata, or None."""
+    rb_id = _normalize_rate_book_id(rate_book_id)
     cat_l = (category or "").strip().lower()
     sub_l = (subtype or "").strip().lower().replace("-", "_")
     if not sub_l:
         return None
     with _connect(db_path) as conn:
         if unit:
-            exact = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT rate_book_id, rate_code, category, subtype, description, unit,
                        unit_rate, gst_pct, wastage_pct, currency
                 FROM material_rates_v2
                 WHERE rate_book_id = ? AND LOWER(category) = ? AND LOWER(subtype) = ? AND LOWER(unit) = LOWER(?)
-                LIMIT 1
+                ORDER BY rate_code ASC
+                LIMIT 5
                 """,
-                (rate_book_id, cat_l, sub_l, unit.strip()),
-            ).fetchone()
+                (rb_id, cat_l, sub_l, unit.strip()),
+            ).fetchall()
         else:
-            exact = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT rate_book_id, rate_code, category, subtype, description, unit,
                        unit_rate, gst_pct, wastage_pct, currency
                 FROM material_rates_v2
                 WHERE rate_book_id = ? AND LOWER(category) = ? AND LOWER(subtype) = ?
-                LIMIT 1
+                ORDER BY rate_code ASC
+                LIMIT 5
                 """,
-                (rate_book_id, cat_l, sub_l),
-            ).fetchone()
-    return dict(exact) if exact is not None else None
+                (rb_id, cat_l, sub_l),
+            ).fetchall()
+    if not rows:
+        return None
+    dicts = [dict(r) for r in rows]
+    return _annotate_ambiguous(
+        dicts[0],
+        dicts,
+        f"exact lookup ({rb_id}, {cat_l}/{sub_l}, unit={unit or '*'})",
+    )
 
 
 def find_best_rate(
@@ -1302,13 +1408,16 @@ def find_best_rate(
 
     Returns None when no credible category+unit-compatible match meets threshold
     (never silently falls back to OTHER-MISC unless allow_fallback=True).
+    On ambiguous ties / category-only multi-matches, deterministically picks ORDER BY rate_code ASC
+    and attaches ambiguous=True, ambiguity_warning, and candidate_rate_codes.
     """
+    rb_id = _normalize_rate_book_id(rate_book_id)
     cat_l = (category or "").strip().lower()
     sub_l = (subtype or "").strip().lower().replace("-", "_")
 
     # 1. Exact category + subtype (+ unit if provided) match for 100% determinism on known specs.
     if sub_l:
-        exact = find_exact_rate(cat_l, sub_l, unit, db_path=db_path, rate_book_id=rate_book_id)
+        exact = find_exact_rate(cat_l, sub_l, unit, db_path=db_path, rate_book_id=rb_id)
         if exact is not None:
             return exact
 
@@ -1318,18 +1427,30 @@ def find_best_rate(
             sub_l.replace("_", " "),
             category=cat_l,
             unit=unit,
-            rate_book_id=rate_book_id,
-            limit=3,
+            rate_book_id=rb_id,
+            limit=5,
             min_relevance=min_relevance,
             db_path=db_path,
         )
         if fts_hits:
-            return fts_hits[0]
+            top = fts_hits[0]
+            tied = [
+                h
+                for h in fts_hits
+                if h["non_cat_overlap"] == top["non_cat_overlap"]
+                and h["token_overlap"] == top["token_overlap"]
+                and abs(h["relevance"] - top["relevance"]) <= 1e-4
+            ]
+            return _annotate_ambiguous(
+                top,
+                tied,
+                f"FTS5 lookup ({rb_id}, {cat_l}/{sub_l}, unit={unit or '*'})",
+            )
 
-    # 3. No subtype provided: allow category + unit match only if unique/unambiguous.
+    # 3. No subtype provided: deterministic ORDER BY rate_code ASC with ambiguity metadata.
     if not sub_l and cat_l:
         with _connect(db_path) as conn:
-            params: list[Any] = [rate_book_id, cat_l]
+            params: list[Any] = [rb_id, cat_l]
             sql = """
                 SELECT rate_book_id, rate_code, category, subtype, description, unit,
                        unit_rate, gst_pct, wastage_pct, currency
@@ -1339,13 +1460,18 @@ def find_best_rate(
             if unit:
                 sql += " AND LOWER(unit) = LOWER(?)"
                 params.append(unit.strip())
-            sql += " ORDER BY rate_code LIMIT 1"
-            row = conn.execute(sql, params).fetchone()
-            if row is not None:
-                return dict(row)
+            sql += " ORDER BY rate_code ASC LIMIT 10"
+            rows = conn.execute(sql, params).fetchall()
+            if rows:
+                dicts = [dict(r) for r in rows]
+                return _annotate_ambiguous(
+                    dicts[0],
+                    dicts,
+                    f"category-only lookup ({rb_id}, {cat_l}, unit={unit or '*'})",
+                )
 
     if allow_fallback:
-        return get_rate_by_code("OTHER-MISC", db_path, rate_book_id=rate_book_id)
+        return get_rate_by_code("OTHER-MISC", db_path, rate_book_id=rb_id)
     return None
 
 
@@ -1358,11 +1484,12 @@ def lookup_material_rate(
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> dict[str, Any]:
     """Look up an exact material unit rate from local rates.db by rate_code and rate_book_id."""
-    row = get_rate_by_code(rate_code, rate_book_id=rate_book_id)
+    rb_id = _normalize_rate_book_id(rate_book_id)
+    row = get_rate_by_code(rate_code, rate_book_id=rb_id)
     if row is None:
         return {
             "found": False,
-            "rate_book_id": rate_book_id,
+            "rate_book_id": rb_id,
             "rate_code": rate_code,
             "error": "Rate code not found in rates.db",
         }
@@ -1376,13 +1503,14 @@ def search_rate_catalog(
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> list[dict[str, Any]]:
     """BM25-ranked FTS5 search over rates.db by category and natural-language keyword. Returns top 5 matches."""
+    rb_id = _normalize_rate_book_id(rate_book_id)
     cat = category.strip().lower()
     kw = keyword.strip()
     if kw:
         return search_rate_catalog_fts(
             kw,
             category=cat,
-            rate_book_id=rate_book_id,
+            rate_book_id=rb_id,
             limit=5,
         )
     with _connect() as conn:
@@ -1394,7 +1522,7 @@ def search_rate_catalog(
             WHERE rate_book_id = ? AND LOWER(category) = ?
             ORDER BY rate_code LIMIT 5
             """,
-            (rate_book_id, cat),
+            (rb_id, cat),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -1402,10 +1530,11 @@ def search_rate_catalog(
 @tool
 def list_rate_categories(rate_book_id: str = DEFAULT_RATE_BOOK_ID) -> list[str]:
     """List all distinct architectural rate categories available in the selected rate book."""
+    rb_id = _normalize_rate_book_id(rate_book_id)
     with _connect() as conn:
         rows = conn.execute(
             "SELECT DISTINCT category FROM material_rates_v2 WHERE rate_book_id = ? ORDER BY category",
-            (rate_book_id,),
+            (rb_id,),
         ).fetchall()
     return [r["category"] for r in rows]
 
@@ -1422,6 +1551,7 @@ def prefetch_shortlist(
     Respects rate_book_id, category, unit compatibility, and CATALOG_MISS_REVIEW thresholds
     (returns [] for out-of-catalog specialty items so the agent marks unresolved=true).
     """
+    rb_id = _normalize_rate_book_id(rate_book_id)
     shortlist: dict[str, list[dict[str, Any]]] = {}
     for el in elements:
         el_id = el.element_id if hasattr(el, "element_id") else str(el["element_id"])
@@ -1434,14 +1564,14 @@ def prefetch_shortlist(
             sub,
             unit,
             db_path=db_path,
-            rate_book_id=rate_book_id,
+            rate_book_id=rb_id,
             allow_fallback=False,
         )
         fts_hits = search_rate_catalog_fts(
             sub.replace("_", " "),
             category=cat,
             unit=unit,
-            rate_book_id=rate_book_id,
+            rate_book_id=rb_id,
             limit=limit,
             db_path=db_path,
         )
@@ -1473,12 +1603,13 @@ def batch_search_rate_catalog(
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> dict[str, list[dict[str, Any]]]:
     """Run multiple natural-language FTS5 BM25 searches in a single tool call. Returns top 3 hits per query."""
+    rb_id = _normalize_rate_book_id(rate_book_id)
     results: dict[str, list[dict[str, Any]]] = {}
     for raw_q in queries[:8]:
         q = str(raw_q).strip()
         if not q:
             continue
-        hits = search_rate_catalog_fts(q, rate_book_id=rate_book_id, limit=3)
+        hits = search_rate_catalog_fts(q, rate_book_id=rb_id, limit=3)
         results[q] = [
             {
                 "rate_code": h["rate_code"],
@@ -1497,9 +1628,10 @@ def lookup_rate_assembly(
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
 ) -> dict[str, Any]:
     """Look up a composite construction assembly recipe (e.g., ASM-WALL-BRK-115) and its child rate multipliers."""
-    asm = get_assembly(assembly_code, rate_book_id=rate_book_id)
+    rb_id = _normalize_rate_book_id(rate_book_id)
+    asm = get_assembly(assembly_code, rate_book_id=rb_id)
     if asm is None:
-        return {"found": False, "rate_book_id": rate_book_id, "assembly_code": assembly_code, "members": []}
+        return {"found": False, "rate_book_id": rb_id, "assembly_code": assembly_code, "members": []}
     return {"found": True, **asm}
 
 
@@ -1595,6 +1727,7 @@ def import_rate_book(
     completely leaving prior rates and FTS5 index untouched.
     """
     t0 = time.perf_counter()
+    rate_book_id = _normalize_rate_book_id(rate_book_id)
     src = Path(file_path)
     if not src.exists():
         raise FileNotFoundError(f"Rate import file not found: {src}")

@@ -28,3 +28,11 @@ jobs:
       - name: Verify zero-GPU CPU suite
         run: |
           python -m pytest -m "not gpu" -v
+
+      - name: Verify dependency consistency
+        run: |
+          python -m pip check
+
+      - name: Verify offline deterministic eval gates
+        run: |
+          python evals.py --offline --deterministic --subset all

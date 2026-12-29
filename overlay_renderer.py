@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 from pathlib import Path
 
 import ezdxf
@@ -424,5 +425,19 @@ def render_traceability_overlay(
             "</svg>\n"
         )
 
-    svg_path.write_text(svg_content, encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target_dir),
+        prefix=f".{thread_id}_",
+        suffix=".tmp.svg",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(svg_content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, svg_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return svg_path

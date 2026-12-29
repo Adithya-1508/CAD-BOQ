@@ -16,6 +16,7 @@ Feature 002 upgrades (100% CPU-only, zero new pip dependencies, zero eager torch
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import math
@@ -30,12 +31,13 @@ from pathlib import Path
 from typing import Any
 
 import ezdxf
+import httpx
 import pymupdf
 from dotenv import load_dotenv
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda
 from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import polygonize
+from shapely.ops import polygonize, unary_union
 from shapely.validation import make_valid
 
 from gpu_guard import build_chat_ollama, flush_cuda_cache, get_vram_snapshot
@@ -50,6 +52,7 @@ DEFAULT_SNAP_TOLERANCE_MM = float(os.getenv("SNAP_TOLERANCE_MM", "3.0"))
 DEFAULT_MAX_PDF_PAGES = int(os.getenv("MAX_PDF_PAGES", "10"))
 DEFAULT_OCR_TILE_DPI = int(os.getenv("OCR_TILE_DPI", "250"))
 DEFAULT_PDF_TEXT_CHAR_BUDGET = int(os.getenv("PDF_TEXT_CHAR_BUDGET", "8000"))
+DEFAULT_OLLAMA_INTAKE_TIMEOUT_SEC = float(os.getenv("OLLAMA_INTAKE_TIMEOUT_SEC", "120"))
 OCR_SUBPROCESS_TIMEOUT_SEC = int(os.getenv("OCR_SUBPROCESS_TIMEOUT_SEC", "90"))
 OCR_MAX_IMAGE_DIM = int(os.getenv("OCR_MAX_IMAGE_DIM", "2400"))
 DWG_CONVERT_TIMEOUT_SEC = int(os.getenv("DWG_CONVERT_TIMEOUT_SEC", "30"))
@@ -410,30 +413,47 @@ def _polygon_area(pts: list[tuple[float, float]]) -> float:
     return float(poly.area)
 
 
+_DOOR_TOKENS = {"DOOR", "DOORS", "PUERTA", "PORTA", "ABERTURA", "ABERTURAS"}
+_WIN_TOKENS = {"WIN", "WINDOW", "WINDOWS", "GLAZ", "JANELA", "VENTANA"}
+
+
+def _tokenize_cad_name(text: str) -> set[str]:
+    """Split block/layer names on separators, CamelCase, and alpha/digit boundaries into uppercase tokens."""
+    if not text:
+        return set()
+    s = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(text))
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
+    s = re.sub(r"([A-Za-z])(\d)", r"\1 \2", s)
+    s = re.sub(r"(\d)([A-Za-z])", r"\1 \2", s)
+    return set(re.findall(r"[A-Z0-9]+", s.upper()))
+
+
 def _infer_block_meta(block_name: str, layer: str) -> tuple[str, str]:
-    key = f"{block_name} {layer}".upper()
-    if "GLS" in key or "GLASS" in key:
-        return "door", "glass_door_1200mm"
-    if "FIRE" in key:
-        return "door", "fire_door_900mm"
-    if "PNL" in key or "MAIN" in key:
-        return "door", "teak_panel_door_1000mm"
-    if "DOOR" in key:
-        return "door", "flush_door_900mm"
-    if "UPVC" in key:
-        return "window", "upvc_dgu_1500mm"
-    if "FIX" in key and "WIN" in key:
-        return "window", "fixed_ventilator_900mm"
-    if "WIN" in key:
-        return "window", "aluminum_sliding_1200mm"
-    if "WC" in key:
+    tokens = _tokenize_cad_name(block_name) | _tokenize_cad_name(layer)
+    # Evaluate fixture tokens before door modifiers so e.g. FIX-LED-PNL -> fixture/led_panel_18w.
+    if "WC" in tokens:
         return "fixture", "wc_wall_hung"
-    if "BASIN" in key:
+    if "BASIN" in tokens:
         return "fixture", "wash_basin"
-    if "SINK" in key:
+    if "SINK" in tokens:
         return "fixture", "kitchen_sink_ss"
-    if "LED" in key:
+    if "LED" in tokens:
         return "fixture", "led_panel_18w"
+    # Door modifiers require an explicit door token so e.g. DOMAIN_MARKER never matches door.
+    if tokens & _DOOR_TOKENS:
+        if {"GLS", "GLASS"} & tokens:
+            return "door", "glass_door_1200mm"
+        if "FIRE" in tokens:
+            return "door", "fire_door_900mm"
+        if {"PNL", "MAIN"} & tokens:
+            return "door", "teak_panel_door_1000mm"
+        return "door", "flush_door_900mm"
+    if "UPVC" in tokens:
+        return "window", "upvc_dgu_1500mm"
+    if "FIX" in tokens and (tokens & _WIN_TOKENS):
+        return "window", "fixed_ventilator_900mm"
+    if tokens & _WIN_TOKENS:
+        return "window", "aluminum_sliding_1200mm"
     return "other", block_name.lower() or "misc_block"
 
 
@@ -504,6 +524,111 @@ def _snap_endpoints_and_segments(
     return snapped
 
 
+def _extract_polygon_parts(geom: Any, min_area: float = 0.05) -> list[Polygon]:
+    """Extract valid Polygon components above min_area from any Shapely geometry."""
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom] if geom.area > min_area else []
+    if hasattr(geom, "geoms"):
+        parts: list[Polygon] = []
+        for g in geom.geoms:
+            parts.extend(_extract_polygon_parts(g, min_area=min_area))
+        return parts
+    return []
+
+
+def _compute_net_room_groups(
+    explicit_rooms: list[tuple[str, list[tuple[float, float]], str, str, str]],
+) -> tuple[list[tuple[str, str, str, float, list[str]]], list[str]]:
+    """Repair invalid rooms, subtract inner holes, deduplicate overlaps via unary_union, and preserve aliases.
+
+    Returns (groups, warnings) where each group is (category, subtype, primary_layer, area_m2, provenances).
+    """
+    warnings: list[str] = []
+    valid_entries: list[tuple[Polygon, str, str, str, str]] = []
+    for layer, pts, cat, sub, prov in explicit_rooms:
+        if len(pts) < 3:
+            continue
+        poly = Polygon(pts)
+        if not poly.is_valid:
+            poly = make_valid(poly)
+            warnings.append(f"Repaired self-intersecting/invalid room polygon on layer '{layer}'.")
+        for part in _extract_polygon_parts(poly, min_area=0.05):
+            valid_entries.append((part, layer, cat, sub, prov))
+
+    if not valid_entries:
+        return [], warnings
+
+    # Sort descending by area so outer rooms enclose strictly smaller inner courtyard/shaft holes.
+    ordered = sorted(valid_entries, key=lambda item: item[0].area, reverse=True)
+    consumed_as_hole: set[int] = set()
+    hole_subtracted = 0
+    net_entries: list[tuple[Polygon, str, str, str, str]] = []
+
+    for i, (outer_poly, layer_i, cat_i, sub_i, prov_i) in enumerate(ordered):
+        if i in consumed_as_hole:
+            continue
+        cur = outer_poly
+        for j in range(i + 1, len(ordered)):
+            if j in consumed_as_hole:
+                continue
+            inner_poly = ordered[j][0]
+            # Strictly smaller area guard keeps identical duplicate polygons from cancelling to 0.
+            if outer_poly.covers(inner_poly) and inner_poly.area < outer_poly.area * 0.999:
+                diff = cur.difference(inner_poly)
+                cur = diff if diff.is_valid else make_valid(diff)
+                consumed_as_hole.add(j)
+                hole_subtracted += 1
+        for part in _extract_polygon_parts(cur, min_area=0.05):
+            net_entries.append((part, layer_i, cat_i, sub_i, prov_i))
+
+    if hole_subtracted > 0:
+        warnings.append(
+            f"ROOM_HOLE_SUBTRACTED: subtracted {hole_subtracted} inner courtyard/shaft hole polygon(s)."
+        )
+
+    # Group net polygons by (category, subtype) to preserve firm-alias subtypes.
+    groups_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for poly, layer, cat, sub, prov in net_entries:
+        key = (cat, sub)
+        if key not in groups_map:
+            groups_map[key] = {"polys": [], "layers": [], "provs": []}
+        groups_map[key]["polys"].append(poly)
+        if layer not in groups_map[key]["layers"]:
+            groups_map[key]["layers"].append(layer)
+        if prov and prov not in groups_map[key]["provs"]:
+            groups_map[key]["provs"].append(prov)
+
+    claimed_union: Any = None
+    overlap_deduped = False
+    results: list[tuple[str, str, str, float, list[str]]] = []
+    for (cat, sub), info in groups_map.items():
+        raw_sum = sum(p.area for p in info["polys"])
+        merged = unary_union(info["polys"])
+        if not merged.is_valid:
+            merged = make_valid(merged)
+        if raw_sum - merged.area > 0.05:
+            overlap_deduped = True
+        if claimed_union is not None and not merged.is_empty:
+            prev_area = merged.area
+            merged = merged.difference(claimed_union)
+            if not merged.is_valid:
+                merged = make_valid(merged)
+            if prev_area - merged.area > 0.05:
+                overlap_deduped = True
+        if merged.area > 0.05:
+            claimed_union = merged if claimed_union is None else unary_union([claimed_union, merged])
+            results.append((cat, sub, info["layers"][0], float(merged.area), info["provs"]))
+
+    if overlap_deduped:
+        warnings.append(
+            "ROOM_OVERLAP_DEDUPLICATED: merged overlapping/duplicate room polygons via Shapely unary_union."
+        )
+
+    return results, warnings
+
+
 def _polygonize_rooms_cpu(
     snapped_walls: list[tuple[tuple[float, float], tuple[float, float], str, str]],
     explicit_rooms: list[tuple[str, list[tuple[float, float]]]],
@@ -513,13 +638,11 @@ def _polygonize_rooms_cpu(
     room_areas: list[tuple[str, float]] = []
 
     if explicit_rooms:
-        for layer, pts in explicit_rooms:
-            poly = Polygon(pts)
-            if not poly.is_valid:
-                poly = make_valid(poly)
-                warnings.append(f"Repaired self-intersecting/invalid room polygon on layer '{layer}'.")
-            if poly.area > 0.05:
-                room_areas.append((layer, float(poly.area)))
+        wrapped = [(layer, pts, "room", "vitrified_tile_flooring", "") for layer, pts in explicit_rooms]
+        groups, g_warnings = _compute_net_room_groups(wrapped)
+        warnings.extend(g_warnings)
+        for _cat, _sub, primary_layer, area, _provs in groups:
+            room_areas.append((primary_layer, area))
         return room_areas, warnings
 
     if snapped_walls:
@@ -722,24 +845,53 @@ def _verify_dxf_scale(
 
 def _dim_to_meters(raw_val: str | float, scale_hint: float) -> float | None:
     try:
-        num_s = str(raw_val).strip().lower()
-        unit_mult = scale_hint
-        if num_s.endswith("mm"):
-            num_s = num_s[:-2].strip()
-            unit_mult = 0.001
-        elif num_s.endswith("cm"):
-            num_s = num_s[:-2].strip()
-            unit_mult = 0.01
-        elif num_s.endswith("m") and not num_s.endswith("mm") and not num_s.endswith("cm"):
-            num_s = num_s[:-1].strip()
-            unit_mult = 1.0
-        val = float(num_s)
+        num_s = str(raw_val).strip()
+        if not num_s:
+            return None
+        # Strip optional leading attribute assignment prefix (e.g. "WIDTH=90cm" -> "90cm").
+        m_kv = re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.+)$", num_s)
+        if m_kv:
+            num_s = m_kv.group(1).strip()
+
+        # 1. Compound feet-inches (e.g. 3'-0", 3'-6 1/2", 10'-6").
+        m_ftin = re.match(
+            r"^\s*(\d+(?:\.\d+)?)\s*'\s*[-]?\s*(\d+(?:\.\d+)?)(?:\s+(\d+)\s*/\s*(\d+))?\s*\"?\s*$",
+            num_s,
+        )
+        if m_ftin:
+            feet = float(m_ftin.group(1))
+            inches = float(m_ftin.group(2))
+            if m_ftin.group(3) and m_ftin.group(4):
+                denom = float(m_ftin.group(4))
+                if denom > 0:
+                    inches += float(m_ftin.group(3)) / denom
+            total_m = (feet * 12.0 + inches) * 0.0254
+            return round(total_m, 6) if total_m > 0 else None
+
+        # 2. Strip thousands commas between digits (e.g. "1,200 mm" -> "1200 mm").
+        num_s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", num_s)
+        m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(mm|cm|m|ft|'|in|\")?\s*$", num_s, flags=re.IGNORECASE)
+        if not m:
+            return None
+        val = float(m.group(1))
         if val <= 0:
             return None
-        # Heuristic: architectural door/window widths/heights > 20 are millimeters.
-        if val > 20 and unit_mult == 1.0:
+        unit_tok = (m.group(2) or "").lower()
+        unit_map = {
+            "mm": 0.001,
+            "cm": 0.01,
+            "m": 1.0,
+            "ft": 0.3048,
+            "'": 0.3048,
+            "in": 0.0254,
+            '"': 0.0254,
+        }
+        if unit_tok in unit_map:
+            return round(val * unit_map[unit_tok], 6)
+        # Heuristic ONLY when no explicit unit suffix was supplied: door/window dims > 20 are mm.
+        if val > 20 and scale_hint == 1.0:
             return val * 0.001
-        return val * unit_mult
+        return val * scale_hint
     except (TypeError, ValueError):
         return None
 
@@ -975,12 +1127,12 @@ def _parse_dxf_cpu(
 
     raw_wall_segments: list[tuple[tuple[float, float], tuple[float, float], str, str]] = []
     curved_wall_len_by_subtype: dict[str, tuple[float, str]] = {}
-    explicit_rooms: list[tuple[str, list[tuple[float, float]]]] = []
-    hatch_rooms: list[tuple[str, Polygon]] = []
+    explicit_rooms: list[tuple[str, list[tuple[float, float]], str, str, str]] = []
+    hatch_rooms: list[tuple[str, Polygon, str, str, str]] = []
     glazing_points: list[tuple[float, float, str]] = []
     area_iden_texts: list[tuple[str, str]] = []
     door_swing_arcs: list[tuple[float, float, float, str]] = []  # (cx, cy, radius_m, layer)
-    ceiling_area = 0.0
+    ceiling_by_subtype: dict[str, dict[str, Any]] = {}
     block_counts: dict[tuple[str, str, str, str | None, float | None, float | None], int] = {}
     opening_points: list[tuple[float, float, str, float]] = []  # (x, y, category, area_m2)
     texts: list[str] = list(ps_texts)
@@ -1006,7 +1158,7 @@ def _parse_dxf_cpu(
         visited_blocks: frozenset[str],
         inherited_layer: str | None = None,
     ) -> None:
-        nonlocal ceiling_area, expanded_block_count, expanded_entities_count, budget_capped
+        nonlocal expanded_block_count, expanded_entities_count, budget_capped
         if depth > 0:
             expanded_entities_count += 1
             if expanded_entities_count > max_expanded_entities:
@@ -1072,6 +1224,34 @@ def _parse_dxf_cpu(
                     c = ent.dxf.center
                     door_swing_arcs.append((float(c.x) * scale, float(c.y) * scale, rad_m, layer))
 
+        elif etype == "SPLINE":
+            if (alias_hit is not None and alias_hit["category"] == "wall") or (
+                alias_hit is None and _is_wall_layer(layer_u)
+            ):
+                if alias_hit is not None:
+                    subtype = alias_hit["subtype"]
+                    wall_alias_provenance[subtype] = f"alias:{alias_hit['layer_pattern']}"
+                    wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> wall/{subtype} (pattern='{alias_hit['layer_pattern']}')"
+                    if wmsg not in seen_alias_warnings:
+                        seen_alias_warnings.add(wmsg)
+                        alias_notes.append(wmsg)
+                else:
+                    subtype = _wall_subtype_for_layer(layer_u)
+                flat_tol = max(1e-4, 0.01 / max(scale, 1e-6))
+                try:
+                    sp_pts = [(float(p.x) * scale, float(p.y) * scale) for p in ent.flattening(distance=flat_tol)]
+                    spline_len = sum(
+                        math.hypot(sp_pts[k + 1][0] - sp_pts[k][0], sp_pts[k + 1][1] - sp_pts[k][1])
+                        for k in range(len(sp_pts) - 1)
+                    )
+                    if spline_len > 0.02:
+                        prev_l, prev_lyr = curved_wall_len_by_subtype.get(subtype, (0.0, layer))
+                        curved_wall_len_by_subtype[subtype] = (prev_l + spline_len, prev_lyr)
+                except Exception as exc:
+                    _add_hardening_warning(
+                        f"SPLINE_FLATTEN_FAILED: layer='{layer}' skipped ({type(exc).__name__}: {exc})."
+                    )
+
         elif etype == "LWPOLYLINE":
             raw_xyb = list(ent.get_points("xyb"))
             pts = [(float(p[0]) * scale, float(p[1]) * scale) for p in raw_xyb]
@@ -1086,11 +1266,14 @@ def _parse_dxf_cpu(
                         seen_alias_warnings.add(wmsg)
                         alias_notes.append(wmsg)
                     if acat == "ceiling":
-                        ceiling_area += _polygon_area(pts)
+                        c_info = ceiling_by_subtype.setdefault(asub, {"area": 0.0, "layer": layer, "provs": []})
+                        c_info["area"] += _polygon_area(pts)
+                        if prov not in c_info["provs"]:
+                            c_info["provs"].append(prov)
                         if prov not in ceiling_alias_provenance:
                             ceiling_alias_provenance.append(prov)
                     elif acat in {"room", "flooring"}:
-                        explicit_rooms.append((layer, pts))
+                        explicit_rooms.append((layer, pts, acat, asub, prov))
                         if prov not in room_alias_provenance:
                             room_alias_provenance.append(prov)
                     elif acat == "wall":
@@ -1108,9 +1291,12 @@ def _parse_dxf_cpu(
                                 else:
                                     raw_wall_segments.append((p_a, p_b, asub, layer))
                 elif _is_ceil_layer(layer_u):
-                    ceiling_area += _polygon_area(pts)
+                    c_info = ceiling_by_subtype.setdefault(
+                        "acoustic_grid_ceiling", {"area": 0.0, "layer": "A-CEILING", "provs": []}
+                    )
+                    c_info["area"] += _polygon_area(pts)
                 elif _is_room_layer(layer_u):
-                    explicit_rooms.append((layer, pts))
+                    explicit_rooms.append((layer, pts, "room", "vitrified_tile_flooring", ""))
                 elif _is_wall_layer(layer_u):
                     subtype = _wall_subtype_for_layer(layer_u)
                     center = _extract_closed_wall_prism_centerline(pts)
@@ -1157,12 +1343,13 @@ def _parse_dxf_cpu(
                 or (alias_hit is None and _is_room_layer(layer_u))
             )
             if is_room_hatch:
+                h_cat = alias_hit["category"] if alias_hit is not None else "room"
+                h_sub = alias_hit["subtype"] if alias_hit is not None else "vitrified_tile_flooring"
+                h_prov = f"alias:{alias_hit['layer_pattern']}" if alias_hit is not None else ""
                 for hp in _extract_hatch_polygons(ent, scale):
-                    hatch_rooms.append((layer, hp))
-                    if alias_hit is not None:
-                        prov = f"alias:{alias_hit['layer_pattern']}"
-                        if prov not in room_alias_provenance:
-                            room_alias_provenance.append(prov)
+                    hatch_rooms.append((layer, hp, h_cat, h_sub, h_prov))
+                    if h_prov and h_prov not in room_alias_provenance:
+                        room_alias_provenance.append(h_prov)
 
         elif etype == "INSERT":
             bname = str(ent.dxf.name)
@@ -1210,6 +1397,12 @@ def _parse_dxf_cpu(
                 # Locked C5: aggregate unclassifiable anonymous * / A$C* blocks per layer.
                 if cat == "other" and (bname.startswith("*") or bname_u.startswith("A$C")):
                     sub = "anonymous_cad_block"
+                elif cat == "other":
+                    # Locked C3 Option A: keep unmapped INSERT as 'other' with explicit warning for HITL/alias.
+                    _add_hardening_warning(
+                        f"UNMAPPED_BLOCK_INSERT: block='{bname}' on layer='{layer}' did not match any "
+                        "known trade token or firm alias; escalated as 'other' for HITL/alias."
+                    )
             # Parse block ATTRIBs for schedule dimensions & subtype overrides.
             attrs: dict[str, str] = {}
             for att in getattr(ent, "attribs", []):
@@ -1236,10 +1429,28 @@ def _parse_dxf_cpu(
                 if not spec_val and t_entry.subtype:
                     sub = t_entry.subtype
 
-            # Account for block xscale/yscale if explicit attributes absent.
+            # Account for block xscale/yscale magnitude when explicit WIDTH/HEIGHT attributes are absent.
             xscale = abs(float(getattr(ent.dxf, "xscale", 1.0) or 1.0))
-            if width_m is not None and xscale not in (0.0, 1.0) and "WIDTH" not in attrs:
-                width_m = round(width_m * xscale, 4)
+            yscale = abs(float(getattr(ent.dxf, "yscale", 1.0) or 1.0))
+            if xscale <= 0.0:
+                xscale = 1.0
+            if yscale <= 0.0:
+                yscale = 1.0
+            if cat in {"door", "window"}:
+                dw, dh = _default_opening_dims(cat, sub)
+                scaled = (abs(xscale - 1.0) > 1e-6) or (abs(yscale - 1.0) > 1e-6)
+                if scaled:
+                    if "WIDTH" not in attrs:
+                        base_w = width_m if width_m is not None else dw
+                        width_m = round(base_w * xscale, 4)
+                    if "HEIGHT" not in attrs:
+                        base_h = height_m if height_m is not None else dh
+                        height_m = round(base_h * yscale, 4)
+            else:
+                if width_m is not None and abs(xscale - 1.0) > 1e-6 and "WIDTH" not in attrs:
+                    width_m = round(width_m * xscale, 4)
+                if height_m is not None and abs(yscale - 1.0) > 1e-6 and "HEIGHT" not in attrs:
+                    height_m = round(height_m * yscale, 4)
 
             if attrs and (width_m or height_m or sched_tag):
                 area_m2 = round(width_m * height_m, 4) if (width_m and height_m) else None
@@ -1274,10 +1485,20 @@ def _parse_dxf_cpu(
             f"NESTED_BLOCKS_EXPANDED: recursively expanded {expanded_block_count} composite INSERT(s)."
         )
 
-    # Feature 002: CPU shapely snapping & room polygonization
+    # Feature 002/009: CPU shapely snapping, hole subtraction, overlap unary_union & alias subtype preservation.
     snap_tol_m = max(0.0, float(snap_tolerance_mm)) * 0.001
     snapped_walls = _snap_endpoints_and_segments(raw_wall_segments, tol_m=snap_tol_m)
-    room_areas, geom_warnings = _polygonize_rooms_cpu(snapped_walls, explicit_rooms)
+    room_groups: list[tuple[str, str, str, float, list[str]]] = []
+    geom_warnings: list[str] = []
+    if explicit_rooms:
+        room_groups, geom_warnings = _compute_net_room_groups(explicit_rooms)
+    else:
+        poly_rooms, geom_warnings = _polygonize_rooms_cpu(snapped_walls, [])
+        if poly_rooms:
+            room_groups = [
+                ("room", "vitrified_tile_flooring", poly_rooms[0][0], sum(a for _, a in poly_rooms), [])
+            ]
+    room_areas: list[tuple[str, float]] = [(lyr, area) for _, _, lyr, area, _ in room_groups]
 
     # Feature 008: Collapse parallel double-line wall pairs (after polygonization so closed shells stay intact).
     snapped_walls, merged_pairs, saved_wall_m = _collapse_double_line_walls(snapped_walls)
@@ -1291,23 +1512,33 @@ def _parse_dxf_cpu(
     hatch_used = False
     if hatch_rooms:
         existing_room_layers = {lyr.upper() for lyr, _ in room_areas}
-        explicit_polys = [Polygon(pts) for _, pts in explicit_rooms if len(pts) >= 3]
-        added_hatch_areas: list[tuple[str, float]] = []
-        for h_layer, h_poly in hatch_rooms:
+        explicit_polys = [Polygon(pts) for _, pts, _, _, _ in explicit_rooms if len(pts) >= 3]
+        added_hatch: list[tuple[str, Polygon, str, str, str]] = []
+        for h_layer, h_poly, h_cat, h_sub, h_prov in hatch_rooms:
             if h_layer.upper() in existing_room_layers:
                 continue
             if any(ep.is_valid and h_poly.intersects(ep) for ep in explicit_polys):
                 continue
             if not room_areas or h_layer.upper() not in existing_room_layers:
-                added_hatch_areas.append((h_layer, float(h_poly.area)))
-        if not room_areas and added_hatch_areas:
-            room_areas.extend(added_hatch_areas)
+                added_hatch.append((h_layer, h_poly, h_cat, h_sub, h_prov))
+        if not room_areas and added_hatch:
+            hatch_groups: dict[tuple[str, str], dict[str, Any]] = {}
+            for h_layer, h_poly, h_cat, h_sub, h_prov in added_hatch:
+                hk = (h_cat, h_sub)
+                g = hatch_groups.setdefault(hk, {"polys": [], "layer": h_layer, "provs": []})
+                g["polys"].append(h_poly)
+                if h_prov and h_prov not in g["provs"]:
+                    g["provs"].append(h_prov)
+            for (h_cat, h_sub), g in hatch_groups.items():
+                u_poly = unary_union(g["polys"])
+                room_groups.append((h_cat, h_sub, g["layer"], float(u_poly.area), g["provs"]))
+                room_areas.append((g["layer"], float(u_poly.area)))
             hatch_used = True
-            total_h = round(sum(a for _, a in added_hatch_areas), 2)
+            total_h = round(sum(a for _, _, _, a, _ in room_groups), 2)
             _add_hardening_warning(
-                f"HATCH_ROOM_FALLBACK: extracted {len(added_hatch_areas)} hatched room polygon(s) totaling {total_h:.2f} m2."
+                f"HATCH_ROOM_FALLBACK: extracted {len(added_hatch)} hatched room polygon(s) totaling {total_h:.2f} m2."
             )
-        elif room_areas and not explicit_rooms and added_hatch_areas:
+        elif room_areas and not explicit_rooms and added_hatch:
             # Polygonized walls already produced room areas: skip HATCH to prevent double-counting.
             pass
 
@@ -1325,6 +1556,7 @@ def _parse_dxf_cpu(
                     iden_sum += val
                     iden_count += 1
         if iden_sum > 0.1:
+            room_groups.append(("room", "vitrified_tile_flooring", iden_layer, round(iden_sum, 2), []))
             room_areas.append((iden_layer, round(iden_sum, 2)))
             iden_rooms_used = True
             _add_hardening_warning(
@@ -1431,40 +1663,66 @@ def _parse_dxf_cpu(
             )
             idx += 1
 
-    if room_areas:
-        total_room = round(sum(a for _, a in room_areas), 2)
-        elements.append(
-            ExtractedElement(
-                element_id="RM-001",
-                category="room",
-                subtype="vitrified_tile_flooring",
-                layer=room_areas[0][0],
-                quantity=total_room,
-                unit="m2",
-                dimensions_note=(
-                    f"{len(room_areas)} {'HATCH boundary' if hatch_used else ('AREA-IDEN label' if iden_rooms_used else 'room')} polygons combined"
-                    + (f" | {', '.join(room_alias_provenance)}" if room_alias_provenance else "")
-                ),
-                confidence=0.95,
-                source="dxf_vector",
-                gross_area_m2=total_room,
-                net_area_m2=total_room,
-            ).model_dump()
+    if room_groups:
+        rm_seq = 0
+        flr_seq = 0
+        single_default = (
+            len(room_groups) == 1
+            and room_groups[0][0] == "room"
+            and room_groups[0][1] == "vitrified_tile_flooring"
         )
+        for g_cat, g_sub, g_layer, g_area, g_provs in room_groups:
+            total_room = round(g_area, 2)
+            if total_room <= 0.05:
+                continue
+            if single_default:
+                el_id = "RM-001"
+            elif g_cat == "flooring":
+                flr_seq += 1
+                el_id = f"FLR-{flr_seq:03d}"
+            else:
+                rm_seq += 1
+                el_id = f"RM-{rm_seq:03d}"
+            provs = g_provs or room_alias_provenance
+            kind_lbl = "HATCH boundary" if hatch_used else ("AREA-IDEN label" if iden_rooms_used else "room")
+            elements.append(
+                ExtractedElement(
+                    element_id=el_id,
+                    category=g_cat,  # type: ignore[arg-type]
+                    subtype=g_sub,
+                    layer=g_layer,
+                    quantity=total_room,
+                    unit="m2",
+                    dimensions_note=(
+                        f"{kind_lbl} polygon(s) combined"
+                        + (f" | {', '.join(provs)}" if provs else "")
+                    ),
+                    confidence=0.95,
+                    source="dxf_vector",
+                    gross_area_m2=total_room,
+                    net_area_m2=total_room,
+                ).model_dump()
+            )
 
-    if ceiling_area > 0.1:
-        clg_val = round(ceiling_area, 2)
+    clg_seq = 0
+    for c_sub, c_info in sorted(ceiling_by_subtype.items()):
+        c_area = float(c_info["area"])
+        if c_area <= 0.1:
+            continue
+        clg_seq += 1
+        clg_val = round(c_area, 2)
+        c_provs = c_info["provs"]
         elements.append(
             ExtractedElement(
-                element_id="CLG-001",
+                element_id=f"CLG-{clg_seq:03d}",
                 category="ceiling",
-                subtype="acoustic_grid_ceiling",
-                layer="A-CEILING",
+                subtype=c_sub,
+                layer=c_info["layer"],
                 quantity=clg_val,
                 unit="m2",
                 dimensions_note=(
                     "Closed ceiling polyline"
-                    + (f" | {', '.join(ceiling_alias_provenance)}" if ceiling_alias_provenance else "")
+                    + (f" | {', '.join(c_provs)}" if c_provs else "")
                 ),
                 confidence=0.93,
                 source="dxf_vector",
@@ -1652,7 +1910,8 @@ def _parse_pdf_cpu(
     has_embedded_images = False
     tmp_dir = Path(".cache_renders")
 
-    page_count = min(len(doc), max(1, max_pages))
+    total_pages = len(doc)
+    page_count = min(total_pages, max(1, max_pages))
     for page_idx in range(page_count):
         page = doc[page_idx]
         page_text = page.get_text("text").strip()
@@ -1683,6 +1942,11 @@ def _parse_pdf_cpu(
     units_detected = _detect_pdf_units_strict(joined_text)
 
     warnings: list[str] = []
+    if total_pages > page_count:
+        warnings.append(
+            f"PDF_PAGE_CAP_EXCEEDED: PDF has {total_pages} pages; processed first {page_count} page(s) "
+            f"(omitted {total_pages - page_count} trailing page(s); MAX_PDF_PAGES={max_pages})."
+        )
     if len(joined_text) > budget:
         warnings.append(
             f"PDF_TEXT_BUDGET_CAPPED: retained {budget} of {len(joined_text)} text characters."
@@ -2292,16 +2556,66 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
         "warnings": payload.get("warnings", []),
     }
 
-    inv: RawCADInventory | None = None
+    raw_timeout = os.getenv("OLLAMA_INTAKE_TIMEOUT_SEC", str(DEFAULT_OLLAMA_INTAKE_TIMEOUT_SEC))
     try:
-        llm = build_chat_ollama(temperature=0.0)
+        intake_timeout_sec = float(raw_timeout)
+        if intake_timeout_sec <= 0:
+            raise ValueError("must be > 0")
+    except ValueError:
+        intake_timeout_sec = 120.0
+
+    inv: RawCADInventory | None = None
+    llm: Any = None
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    timed_out = False
+    try:
+        llm = build_chat_ollama(temperature=0.0, timeout_sec=intake_timeout_sec)
         chain = INTAKE_PROMPT | llm.with_structured_output(RawCADInventory, method="json_schema")
-        result = chain.invoke({"payload_json": json.dumps(compact_payload, separators=(",", ":"))})
+        payload_arg = {"payload_json": json.dumps(compact_payload, separators=(",", ":"))}
+        # Enforce a hard wall-clock deadline because ChatOllama streams NDJSON tokens
+        # (httpx.Timeout.read only bounds idle gaps between chunks, not total generation time).
+        future = executor.submit(chain.invoke, payload_arg)
+        result = future.result(timeout=intake_timeout_sec)
         if isinstance(result, RawCADInventory):
             inv = result
+    except (httpx.TimeoutException, TimeoutError) as exc:
+        timed_out = True
+        # Abort the underlying streaming httpx socket immediately so Ollama stops GPU generation.
+        raw_http = getattr(getattr(llm, "_client", None), "_client", None)
+        if raw_http is not None and hasattr(raw_http, "close"):
+            try:
+                raw_http.close()
+            except Exception:
+                pass
+        logger.warning("PDF LLM intake timed out after %.1fs: %s", intake_timeout_sec, exc)
+        warnings_out = list(payload.get("warnings", []))
+        warnings_out.append(
+            f"PDF_LLM_TIMEOUT: Ollama structured intake exceeded {intake_timeout_sec:.0f}s "
+            f"wall-clock timeout ({type(exc).__name__}); escalating to human review."
+        )
+        # Locked C1 Option A: fail closed with empty elements so validator routes to HITL.
+        if payload.get("units_detected") != "unknown":
+            msg = "NO_ARCHITECTURAL_ELEMENTS: PDF structured intake timed out before elements could be verified."
+            if msg not in warnings_out:
+                warnings_out.append(msg)
+        return RawCADInventory(
+            file_path=payload["file_path"],
+            drawing_type=payload["drawing_type"],
+            units_detected=payload["units_detected"],
+            scale_factor_to_m=payload["scale_factor_to_m"],
+            elements=[],
+            ocr_notes=payload.get("ocr_notes", [])[:30],
+            warnings=warnings_out,
+            scale_verified=bool(payload.get("scale_verified", False)),
+            scale_source=str(payload.get("scale_source", "header")),
+            candidate_scale_ratios=candidates,
+            schedule_entries=schedules,
+        )
     except Exception as exc:
         logger.warning("qwen2.5:3b intake structured output failed, using deterministic fallback: %s", exc)
         payload["warnings"].append(f"LLM intake structured output fallback used: {type(exc).__name__}")
+    finally:
+        executor.shutdown(wait=not timed_out, cancel_futures=True)
 
     if inv is None:
         cpu_els = [ExtractedElement.model_validate(el) for el in payload.get("cpu_elements", [])]
