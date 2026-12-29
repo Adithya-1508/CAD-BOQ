@@ -24,6 +24,7 @@ load_dotenv()
 DEFAULT_STATE_DB_PATH = Path(os.getenv("BOQ_STATE_DB_PATH", "boq_state.db"))
 DEFAULT_CLIENT_ID = "default"
 OVERLAY_VERSION = "2"
+ENGINE_CODE_VERSION = "007.1"
 
 
 def _db_file(db_path: Path | str | None = None) -> Path:
@@ -185,6 +186,12 @@ def compute_cache_key(
     alias_revision: int,
     client_id: str = DEFAULT_CLIENT_ID,
     overlay_version: str = OVERLAY_VERSION,
+    currency: str = "INR",
+    project_name: str = "",
+    run_vision: bool = True,
+    skip_llm_audit: bool = False,
+    model_name: str = "",
+    code_version: str = ENGINE_CODE_VERSION,
 ) -> str:
     payload = json.dumps(
         {
@@ -196,6 +203,12 @@ def compute_cache_key(
             "enable_wastage": bool(enable_wastage),
             "alias_revision": int(alias_revision),
             "overlay_version": str(overlay_version),
+            "currency": str(currency).strip().upper(),
+            "project_name": str(project_name).strip(),
+            "run_vision": bool(run_vision),
+            "skip_llm_audit": bool(skip_llm_audit),
+            "model_name": str(model_name).strip(),
+            "code_version": str(code_version),
         },
         sort_keys=True,
         separators=(",", ":"),

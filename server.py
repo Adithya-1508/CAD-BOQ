@@ -15,11 +15,11 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
 import re
-import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.runnables import RunnableLambda
@@ -90,6 +90,11 @@ async def lifespan(fastapi_app: FastAPI):
     get_master_graph()
     await gpu_guard.start()
     _rebuild_langserve_models(fastapi_app)
+    if not os.getenv("BOQ_API_KEY", "").strip():
+        logger.warning(
+            "BOQ_API_KEY is unset (safe for 127.0.0.1 local use only). "
+            "Set BOQ_API_KEY before binding to a non-localhost interface."
+        )
     logger.info(
         "CAD-to-BOQ server ready | model=%s | currency=%s | checkpointer=%s",
         os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
@@ -113,6 +118,44 @@ app = FastAPI(
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/ui", StaticFiles(directory=str(STATIC_DIR), html=True), name="ui")
+
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB async streaming chunks
+
+
+def _get_max_upload_bytes() -> int:
+    raw = os.getenv("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024))
+    try:
+        val = int(raw)
+        return val if val > 0 else 50 * 1024 * 1024
+    except ValueError:
+        return 50 * 1024 * 1024
+
+
+@app.middleware("http")
+async def optional_api_key_middleware(request: Request, call_next):
+    expected = os.getenv("BOQ_API_KEY", "").strip()
+    if expected:
+        path = request.url.path
+        is_public = (
+            (request.method == "GET" and path in {"/health", "/"})
+            or path == "/ui"
+            or path.startswith("/ui/")
+        )
+        if not is_public:
+            provided = request.headers.get("X-API-Key", "").strip()
+            if not provided:
+                auth = request.headers.get("Authorization", "").strip()
+                if auth.lower().startswith("bearer "):
+                    provided = auth[7:].strip()
+            if not provided or not hmac.compare_digest(
+                provided.encode("utf-8"), expected.encode("utf-8")
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Invalid or missing API key."},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+    return await call_next(request)
 
 
 @app.get("/", include_in_schema=False)
@@ -225,8 +268,19 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             status_code=400,
             detail=f"Unknown rate_book_id '{req.rate_book_id}'. Available: {available}",
         )
+    effective_currency = (req.currency or book["currency"]).strip().upper()
+    book_currency = str(book["currency"]).strip().upper()
+    if effective_currency != book_currency:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Currency mismatch: requested '{effective_currency}' but rate book "
+                f"'{req.rate_book_id}' is denominated in '{book_currency}'. "
+                "FX conversion is not supported."
+            ),
+        )
 
-    # Feature 003: SHA-256 content-hash cache lookup (bypasses GPU entirely on hit).
+    # Feature 003/007: Expanded SHA-256 content-hash cache lookup (bypasses GPU entirely on hit).
     file_sha = compute_file_sha256(target)
     if not req.force_refresh and not req.force_math_fault_once:
         alias_rev = get_alias_revision()
@@ -238,6 +292,11 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             enable_wastage=req.enable_wastage,
             alias_revision=alias_rev,
             client_id=req.client_id,
+            currency=effective_currency,
+            project_name=req.project_name,
+            run_vision=req.run_vision,
+            skip_llm_audit=req.skip_llm_audit,
+            model_name=os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
         )
         cached = get_cached_run(cache_key)
         if cached is not None:
@@ -343,9 +402,39 @@ async def generate_boq_upload(
             detail="Only .dxf, .dwg, and .pdf blueprints are supported.",
         )
 
+    max_bytes = _get_max_upload_bytes()
     saved_path = uploads_dir / f"{uuid.uuid4().hex[:8]}_{Path(file.filename or 'plan').name}"
-    with saved_path.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
+    total_written = 0
+
+    def _write_chunk(path: Path, data: bytes, append: bool) -> None:
+        mode = "ab" if append else "wb"
+        with path.open(mode) as fh:
+            fh.write(data)
+
+    try:
+        append_mode = False
+        while True:
+            chunk = await file.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_written += len(chunk)
+            if total_written > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB.",
+                )
+            await asyncio.to_thread(_write_chunk, saved_path, chunk, append_mode)
+            append_mode = True
+        if not append_mode:
+            await asyncio.to_thread(_write_chunk, saved_path, b"", False)
+    except HTTPException:
+        saved_path.unlink(missing_ok=True)
+        raise
+    except Exception:
+        saved_path.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
 
     target_path = saved_path
     if suffix == ".dwg":

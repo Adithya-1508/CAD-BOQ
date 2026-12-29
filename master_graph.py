@@ -144,6 +144,7 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
         allow_rate_override=allow_override,
         rate_book_id=rate_book_id,
         unresolved_elements=unresolved,
+        enable_wastage=bool(state.get("enable_wastage", False)),
     )
     errors = format_validation_errors(report)
     repair_item_nos = extract_failing_item_nos(report)
@@ -209,7 +210,12 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
                 client_id=alias.client_id or client_id,
             )
 
-    if decision.action == "override_items" and decision.override_boq is not None:
+    if decision.action == "override_items":
+        if decision.override_boq is None:
+            updates["final_status"] = "failed"
+            updates["validation_errors"] = ["[INVALID_OVERRIDE] override_boq is required when action='override_items'."]
+            updates["execution_log"] = ["human_approval: rejected empty override_boq (preventing retry loop)"]
+            return updates
         prev_items = {it["element_id"]: it for it in (state.get("boq_draft") or {}).get("items", [])}
         corr_entries: list[dict[str, Any]] = []
         for new_it in decision.override_boq.items:
@@ -265,6 +271,12 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
     csv_path = out_dir / f"{thread_id}_boq.csv"
     xlsx_path = out_dir / f"{thread_id}_boq.xlsx"
 
+    vrep = state.get("validation_report")
+    validation_ok = isinstance(vrep, dict) and vrep.get("passed") is True
+    final_status: Literal["approved", "approved_with_override"] = (
+        "approved" if validation_ok else "approved_with_override"
+    )
+
     json_payload = {
         "thread_id": thread_id,
         "project_name": boq.project_name,
@@ -275,7 +287,7 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         "assemblies_expanded": boq.assemblies_expanded,
         "partition_count": boq.partition_count,
         "file_sha256": file_sha,
-        "final_status": "approved",
+        "final_status": final_status,
         "boq": boq.model_dump(),
         "validation_report": state.get("validation_report"),
         "human_decision": state.get("human_decision"),
@@ -355,13 +367,12 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         "svg": str(svg_path),
     }
 
-    # Cache ONLY fully approved, validated BOQs with zero unresolved elements.
-    vrep = state.get("validation_report")
-    validation_ok = isinstance(vrep, dict) and vrep.get("passed") is True
+    # Cache ONLY fully approved, validated BOQs with zero unresolved elements (never overrides).
     unresolved = state.get("unresolved_elements") or []
     can_cache = (
         bool(file_sha)
         and not bool(state.get("force_math_fault_once", False))
+        and final_status == "approved"
         and validation_ok
         and not unresolved
         and bool(boq.items)
@@ -380,6 +391,11 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
                     enable_wastage=bool(state.get("enable_wastage", False)),
                     alias_revision=alias_rev,
                     client_id=state.get("client_id", "default"),
+                    currency=boq.currency,
+                    project_name=str(state.get("project_name") or boq.project_name),
+                    run_vision=bool(state.get("run_vision", True)),
+                    skip_llm_audit=bool(state.get("skip_llm_audit", False)),
+                    model_name=os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
                 )
                 store_cached_run(
                     cache_key=cache_key,
@@ -396,12 +412,12 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
             logger.warning("Cache write skipped: %s", exc)
 
     return {
-        "final_status": "approved",
+        "final_status": final_status,
         "file_sha256": file_sha,
         "output_artifacts": artifacts,
         "overlay_artifacts": {"svg": str(svg_path)},
         "execution_log": [
-            f"finalize_node: approved grand_total={boq.grand_total:.2f} {boq.currency} "
+            f"finalize_node: {final_status} grand_total={boq.grand_total:.2f} {boq.currency} "
             f"(book={boq.rate_book_id}) -> {json_path.name}, {xlsx_path.name}, {svg_path.name}"
         ],
     }
@@ -431,6 +447,8 @@ def _route_after_human(
     if action == "approve":
         return "finalize_node"
     if action == "override_items":
+        if decision.get("override_boq") is None:
+            return END
         return "validator_node"
     if action == "reestimate":
         return "boq_estimator_node"
@@ -525,9 +543,18 @@ def run_boq_workflow(
     file_sha256: str = "",
 ) -> dict[str, Any]:
     """Synchronously execute master_graph and return state + next paused nodes."""
-    if get_rate_book(rate_book_id) is None:
+    book = get_rate_book(rate_book_id)
+    if book is None:
         available = [b["rate_book_id"] for b in list_rate_books()]
         raise ValueError(f"Unknown rate_book_id '{rate_book_id}'. Available: {available}")
+    effective_currency = (currency or book["currency"]).strip().upper()
+    book_currency = str(book["currency"]).strip().upper()
+    if effective_currency != book_currency:
+        raise ValueError(
+            f"Currency mismatch: requested '{effective_currency}' but rate book "
+            f"'{rate_book_id}' is denominated in '{book_currency}'. "
+            "FX conversion is not supported; pass matching currency."
+        )
 
     graph = get_master_graph()
     tid = thread_id or f"boq-{uuid.uuid4().hex[:10]}"
@@ -539,7 +566,7 @@ def run_boq_workflow(
         "file_sha256": file_sha256,
         "cache_hit": False,
         "project_name": project_name,
-        "currency": currency or os.getenv("DEFAULT_CURRENCY", "INR"),
+        "currency": effective_currency,
         "run_vision": run_vision,
         "force_math_fault_once": force_math_fault_once,
         "skip_llm_audit": skip_llm_audit,

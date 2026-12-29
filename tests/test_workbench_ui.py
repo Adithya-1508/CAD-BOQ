@@ -346,6 +346,13 @@ def test_full_ui_hitl_lifecycle_upload_to_xlsx(tmp_path: Path, monkeypatch: pyte
                 # Firm alias persisted for client "acme"
                 aliases = client.get("/aliases?client_id=acme").json()
                 assert any(a["layer_pattern"] == "MECH_HVAC_CHILLER" for a in aliases["aliases"])
+
+                # Verify UI bundles handle approved_with_override warning badge cleanly.
+                js_text = client.get("/ui/app.js").text
+                css_text = client.get("/ui/styles.css").text
+                assert "approved_with_override" in js_text
+                assert "APPROVED WITH OVERRIDE" in js_text
+                assert ".badge-approved_with_override" in css_text
                 assert "torch" not in sys.modules
     finally:
         master_graph._MASTER_GRAPH = old_graph

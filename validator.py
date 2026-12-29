@@ -23,8 +23,9 @@ logger = logging.getLogger(__name__)
 
 LINE_TOLERANCE = 0.01
 TOTAL_TOLERANCE = 0.05
+QTY_TOLERANCE = 1e-3
 AUDIT_BATCH_SIZE = 20
-NON_RETRYABLE_ERROR_CODES = frozenset({"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW"})
+NON_RETRYABLE_ERROR_CODES = frozenset({"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW", "CURRENCY_MISMATCH"})
 
 
 def _q2(val: Decimal) -> float:
@@ -42,12 +43,61 @@ def run_deterministic_validation(
     allow_rate_override: bool = False,
     rate_book_id: str | None = None,
     unresolved_elements: list[str] | None = None,
+    enable_wastage: bool | None = None,
 ) -> tuple[bool, list[ValidationIssue], float, float]:
-    """Run exact arithmetic (incl. wastage + GST modes), rate-DB integrity, assembly & coverage checks."""
+    """Run exact arithmetic (incl. wastage + GST modes), inventory truth, rate-DB, assembly & coverage checks."""
     issues: list[ValidationIssue] = []
     rb_id = rate_book_id or boq.rate_book_id or DEFAULT_RATE_BOOK_ID
     book = get_rate_book(rb_id)
     unresolved_set = set(unresolved_elements or [])
+
+    # Currency match check against active rate book (C1: no silent relabeling).
+    if book is not None and boq.currency.strip().upper() != str(book["currency"]).strip().upper():
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="CURRENCY_MISMATCH",
+                message=(
+                    f"BOQ currency '{boq.currency}' does not match rate book '{rb_id}' "
+                    f"currency '{book['currency']}'."
+                ),
+                expected=str(book["currency"]),
+                actual=boq.currency,
+            )
+        )
+
+    # GST mode consistency check against active rate book.
+    if book is not None and boq.gst_mode != book["gst_mode"]:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="GST_MODE_MISMATCH",
+                message=(
+                    f"BOQ gst_mode '{boq.gst_mode}' does not match rate book '{rb_id}' "
+                    f"gst_mode '{book['gst_mode']}'."
+                ),
+                expected=str(book["gst_mode"]),
+                actual=boq.gst_mode,
+            )
+        )
+
+    effective_wastage_on = bool(
+        (boq.wastage_enabled if enable_wastage is None else enable_wastage)
+        or (book["wastage_enabled"] if book else False)
+    )
+    if enable_wastage is not None and boq.wastage_enabled != effective_wastage_on:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="WASTAGE_MISMATCH",
+                message=(
+                    f"BOQ wastage_enabled={boq.wastage_enabled} conflicts with expected "
+                    f"wastage_enabled={effective_wastage_on} for rate book '{rb_id}'."
+                ),
+                expected=str(effective_wastage_on),
+                actual=str(boq.wastage_enabled),
+            )
+        )
 
     # Emit non-retryable CATALOG_MISS_REVIEW issues first for out-of-catalog specialty items.
     for el_id in sorted(unresolved_set):
@@ -75,14 +125,85 @@ def run_deterministic_validation(
     recomputed_subtotal_d = Decimal("0.00")
     recomputed_slab_tax_d = Decimal("0.00")
     covered_element_ids: set[str] = set()
-    checked_assemblies: set[str] = set()
+    seen_direct_ids: set[str] = set()
+    seen_assembly_parents: set[str] = set()
+    seen_child_pairs: set[tuple[str, str]] = set()
+    children_by_parent: dict[str, list[Any]] = {}
     inventory_by_id = {el.element_id: el for el in inventory.elements}
     cont_pct_d = Decimal(str(boq.contingency_pct))
 
     for item in boq.items:
-        covered_element_ids.add(item.element_id)
-        if item.parent_element_id:
-            covered_element_ids.add(item.parent_element_id)
+        # 0. Fabricated & duplicate element checks
+        if item.parent_element_id is None:
+            src_el = inventory_by_id.get(item.element_id)
+            if src_el is None:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="ELEMENT_FABRICATED",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no}: element_id '{item.element_id}' does not exist "
+                            "in RawCADInventory."
+                        ),
+                    )
+                )
+            if item.element_id in seen_direct_ids or item.element_id in seen_assembly_parents:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="DUPLICATE_ELEMENT_BILLING",
+                        item_no=item.item_no,
+                        message=f"Item {item.item_no}: element_id '{item.element_id}' is billed more than once.",
+                    )
+                )
+            seen_direct_ids.add(item.element_id)
+            covered_element_ids.add(item.element_id)
+        else:
+            parent_id = item.parent_element_id
+            src_el = inventory_by_id.get(parent_id)
+            if src_el is None:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="ELEMENT_FABRICATED",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no}: parent_element_id '{parent_id}' does not exist "
+                            "in RawCADInventory."
+                        ),
+                    )
+                )
+            if parent_id in seen_direct_ids:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="DUPLICATE_ELEMENT_BILLING",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no}: element_id '{parent_id}' is billed both directly "
+                            "and via assembly expansion."
+                        ),
+                    )
+                )
+            pair = (parent_id, item.rate_code)
+            if pair in seen_child_pairs:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="DUPLICATE_ELEMENT_BILLING",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no}: duplicate assembly child '{item.rate_code}' "
+                            f"for parent '{parent_id}'."
+                        ),
+                    )
+                )
+            seen_child_pairs.add(pair)
+            seen_assembly_parents.add(parent_id)
+            children_by_parent.setdefault(parent_id, []).append(item)
+            covered_element_ids.add(parent_id)
+            covered_element_ids.add(item.element_id)
 
         # 1. Exact line arithmetic: (qty + wastage_qty) * unit_rate == total_price
         billable_qty = _q4(Decimal(str(item.quantity)) + Decimal(str(item.wastage_qty)))
@@ -148,11 +269,70 @@ def run_deterministic_validation(
                         actual=item.unit,
                     )
                 )
+            if not allow_rate_override and str(db_row["category"]).lower() != item.category.lower():
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="CATEGORY_MISMATCH",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no} ({item.rate_code}): category '{item.category}' "
+                            f"does not match rates.db category '{db_row['category']}'."
+                        ),
+                        expected=str(db_row["category"]),
+                        actual=item.category,
+                    )
+                )
 
-        # 3. Element unit alignment (for non-expanded direct items)
-        if item.parent_element_id is None:
-            src_el = inventory_by_id.get(item.element_id)
-            if src_el is not None and src_el.unit != item.unit:
+            # Wastage validation against active enable_wastage + rate row wastage_pct
+            expected_wastage_pct = float(db_row.get("wastage_pct", 0.0)) if effective_wastage_on else 0.0
+            expected_wastage_qty = _q4(
+                Decimal(str(item.quantity)) * Decimal(str(expected_wastage_pct)) / Decimal("100")
+            )
+            if (
+                abs(item.wastage_pct - expected_wastage_pct) > 1e-4
+                or abs(item.wastage_qty - expected_wastage_qty) > QTY_TOLERANCE
+            ):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="WASTAGE_MISMATCH",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no} ({item.rate_code}): expected wastage "
+                            f"{expected_wastage_pct}% ({expected_wastage_qty}), got "
+                            f"{item.wastage_pct}% ({item.wastage_qty})."
+                        ),
+                        expected=f"{expected_wastage_pct}%/{expected_wastage_qty}",
+                        actual=f"{item.wastage_pct}%/{item.wastage_qty}",
+                    )
+                )
+
+            # Per-line GST % validation against rate book gst_mode
+            if book is not None:
+                expected_gst_pct = (
+                    float(db_row.get("gst_pct", book["default_gst_pct"]))
+                    if book["gst_mode"] == "category_slab"
+                    else float(book["default_gst_pct"])
+                )
+                if abs(item.gst_pct - expected_gst_pct) > 1e-4:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="GST_PCT_MISMATCH",
+                            item_no=item.item_no,
+                            message=(
+                                f"Item {item.item_no} ({item.rate_code}): gst_pct {item.gst_pct}% "
+                                f"does not match '{rb_id}' ({book['gst_mode']}) expected {expected_gst_pct}%."
+                            ),
+                            expected=f"{expected_gst_pct:.2f}",
+                            actual=f"{item.gst_pct:.2f}",
+                        )
+                    )
+
+        # 3. Direct element alignment: unit, category, and quantity vs RawCADInventory
+        if item.parent_element_id is None and src_el is not None:
+            if src_el.unit != item.unit:
                 issues.append(
                     ValidationIssue(
                         severity="error",
@@ -166,32 +346,140 @@ def run_deterministic_validation(
                         actual=item.unit,
                     )
                 )
-        elif item.assembly_code and item.assembly_code not in checked_assemblies:
-            checked_assemblies.add(item.assembly_code)
-            asm = get_assembly(item.assembly_code, rate_book_id=rb_id)
-            if asm is None:
+            if src_el.category.lower() != item.category.lower():
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="CATEGORY_MISMATCH",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no} ({item.element_id}): category '{item.category}' "
+                            f"does not match extracted element category '{src_el.category}'."
+                        ),
+                        expected=src_el.category,
+                        actual=item.category,
+                    )
+                )
+            if abs(item.quantity - src_el.quantity) > QTY_TOLERANCE:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="INVENTORY_QTY_MISMATCH",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no} ({item.element_id}): quantity {item.quantity} "
+                            f"does not match extracted element quantity {src_el.quantity}."
+                        ),
+                        expected=f"{src_el.quantity:.4f}",
+                        actual=f"{item.quantity:.4f}",
+                    )
+                )
+
+    # 3b. Assembly completeness, category match, and multiplier verification per parent element
+    for parent_id, child_items in children_by_parent.items():
+        src_el = inventory_by_id.get(parent_id)
+        asm_codes = {it.assembly_code for it in child_items if it.assembly_code}
+        if not asm_codes:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="ASSEMBLY_INCOMPLETE",
+                    item_no=child_items[0].item_no,
+                    message=f"Expanded children for '{parent_id}' are missing assembly_code metadata.",
+                )
+            )
+            continue
+        if len(asm_codes) > 1:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="DUPLICATE_ELEMENT_BILLING",
+                    item_no=child_items[0].item_no,
+                    message=f"Element '{parent_id}' mixes multiple assemblies: {sorted(asm_codes)}.",
+                )
+            )
+            continue
+        asm_code = next(iter(asm_codes))
+        asm = get_assembly(asm_code, rate_book_id=rb_id)
+        if asm is None:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="ASSEMBLY_MEMBER_MISSING",
+                    item_no=child_items[0].item_no,
+                    message=f"Assembly '{asm_code}' not found in rate book '{rb_id}'.",
+                )
+            )
+            continue
+        if src_el is not None and str(asm.get("category", "")).lower() != src_el.category.lower():
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="ASSEMBLY_CATEGORY_MISMATCH",
+                    item_no=child_items[0].item_no,
+                    message=(
+                        f"Assembly '{asm_code}' (category '{asm.get('category')}') does not match "
+                        f"element '{parent_id}' category '{src_el.category}'."
+                    ),
+                    expected=src_el.category,
+                    actual=str(asm.get("category")),
+                )
+            )
+        expected_members = {m["child_rate_code"]: m for m in asm["members"]}
+        for mem_code, mem in expected_members.items():
+            if mem.get("child_unit_rate") is None:
                 issues.append(
                     ValidationIssue(
                         severity="error",
                         code="ASSEMBLY_MEMBER_MISSING",
-                        item_no=item.item_no,
-                        message=f"Assembly '{item.assembly_code}' not found in rate book '{rb_id}'.",
+                        item_no=child_items[0].item_no,
+                        message=(
+                            f"Assembly '{asm_code}' references missing child "
+                            f"'{mem_code}' in '{rb_id}'."
+                        ),
                     )
                 )
-            else:
-                for mem in asm["members"]:
-                    if mem.get("child_unit_rate") is None:
-                        issues.append(
-                            ValidationIssue(
-                                severity="error",
-                                code="ASSEMBLY_MEMBER_MISSING",
-                                item_no=item.item_no,
-                                message=(
-                                    f"Assembly '{item.assembly_code}' references missing child "
-                                    f"'{mem['child_rate_code']}' in '{rb_id}'."
-                                ),
-                            )
+        actual_codes = {it.rate_code for it in child_items}
+        missing_codes = sorted(set(expected_members) - actual_codes)
+        extra_codes = sorted(actual_codes - set(expected_members))
+        if missing_codes or extra_codes:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="ASSEMBLY_INCOMPLETE",
+                    item_no=child_items[0].item_no,
+                    message=(
+                        f"Assembly '{asm_code}' on '{parent_id}' mismatch: "
+                        f"missing={missing_codes}, extra={extra_codes}."
+                    ),
+                    expected=str(sorted(expected_members)),
+                    actual=str(sorted(actual_codes)),
+                )
+            )
+        if src_el is not None:
+            for ch in child_items:
+                mem = expected_members.get(ch.rate_code)
+                if mem is None:
+                    continue
+                if ch.rate_code.upper().startswith(("PLS-", "PNT-")) and src_el.net_area_m2 is not None:
+                    base_qty = src_el.net_area_m2
+                else:
+                    base_qty = src_el.quantity
+                expected_qty = _q4(Decimal(str(base_qty)) * Decimal(str(mem["qty_multiplier"])))
+                if abs(ch.quantity - expected_qty) > QTY_TOLERANCE:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="ASSEMBLY_MULTIPLIER_MISMATCH",
+                            item_no=ch.item_no,
+                            message=(
+                                f"Item {ch.item_no} ({ch.rate_code} in {asm_code}): expected qty "
+                                f"{expected_qty} ({mem['qty_multiplier']}x {base_qty}), got {ch.quantity}."
+                            ),
+                            expected=f"{expected_qty:.4f}",
+                            actual=f"{ch.quantity:.4f}",
                         )
+                    )
 
     recomputed_subtotal = _q2(recomputed_subtotal_d)
     if abs(recomputed_subtotal - boq.subtotal) > TOTAL_TOLERANCE:
@@ -225,6 +513,19 @@ def run_deterministic_validation(
     if gst_mode == "category_slab":
         expected_tax = _q2(recomputed_slab_tax_d)
     else:
+        if book is not None and abs(boq.tax_pct - float(book["default_gst_pct"])) > 1e-4:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="GST_PCT_MISMATCH",
+                    message=(
+                        f"BOQ flat tax_pct {boq.tax_pct}% does not match rate book '{rb_id}' "
+                        f"default_gst_pct {book['default_gst_pct']}%."
+                    ),
+                    expected=f"{float(book['default_gst_pct']):.2f}",
+                    actual=f"{boq.tax_pct:.2f}",
+                )
+            )
         expected_tax = _q2(Decimal(str(taxable_base)) * Decimal(str(boq.tax_pct)) / Decimal("100"))
 
     if abs(expected_tax - boq.tax_amount) > TOTAL_TOLERANCE:
@@ -330,8 +631,22 @@ def run_llm_semantic_audit(
     summaries: list[str] = []
     overall_ok = True
 
-    llm = build_chat_ollama(temperature=0.0)
-    chain = AUDIT_PROMPT | llm.with_structured_output(SemanticAuditResult, method="json_schema")
+    try:
+        llm = build_chat_ollama(temperature=0.0)
+        chain = AUDIT_PROMPT | llm.with_structured_output(SemanticAuditResult, method="json_schema")
+    except Exception as exc:
+        logger.error("LLM semantic audit initialization failed (failing closed): %s", exc)
+        return SemanticAuditResult(
+            audit_passed=False,
+            issues=[
+                ValidationIssue(
+                    severity="error",
+                    code="AUDIT_LLM_ERROR",
+                    message=f"Semantic audit failed closed during initialization: {exc}",
+                )
+            ],
+            summary="Semantic audit init error (fail closed).",
+        )
 
     for idx, chunk in enumerate(chunks, start=1):
         referenced_ids: list[str] = []
@@ -387,15 +702,16 @@ def run_llm_semantic_audit(
                 if result.summary:
                     summaries.append(f"B{idx}: {result.summary}")
         except Exception as exc:
-            logger.warning("LLM semantic audit batch %d/%d fallback (non-fatal): %s", idx, len(chunks), exc)
+            logger.error("LLM semantic audit batch %d/%d failed (failing closed): %s", idx, len(chunks), exc)
+            overall_ok = False
             all_issues.append(
                 ValidationIssue(
-                    severity="warning",
-                    code="AUDIT_LLM_FALLBACK",
-                    message=f"Semantic audit batch {idx}/{len(chunks)} skipped due to runtime error: {exc}",
+                    severity="error",
+                    code="AUDIT_LLM_ERROR",
+                    message=f"Semantic audit batch {idx}/{len(chunks)} failed closed due to runtime error: {exc}",
                 )
             )
-            summaries.append(f"B{idx}: fallback")
+            summaries.append(f"B{idx}: error")
 
     return SemanticAuditResult(
         audit_passed=overall_ok,
@@ -414,6 +730,7 @@ def validate_boq(
     allow_rate_override: bool = False,
     rate_book_id: str | None = None,
     unresolved_elements: list[str] | None = None,
+    enable_wastage: bool | None = None,
 ) -> ValidationReport:
     """Execute the full Validator Gate: pure Python checks first, then optional batched LLM audit."""
     math_passed, issues, recomputed_sub, recomputed_grand = run_deterministic_validation(
@@ -422,6 +739,7 @@ def validate_boq(
         allow_rate_override=allow_rate_override,
         rate_book_id=rate_book_id,
         unresolved_elements=unresolved_elements,
+        enable_wastage=enable_wastage,
     )
 
     if not math_passed:

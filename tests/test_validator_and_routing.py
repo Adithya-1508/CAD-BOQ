@@ -240,7 +240,20 @@ def test_graph_hitl_interrupt_and_resume() -> None:
         resumed = graph.invoke(None, config=config)
         final_snap = graph.get_state(config)
         assert final_snap.next == ()
-        assert resumed["final_status"] == "approved"
+        assert resumed["final_status"] == "approved_with_override"
+        # Ensure override approval never pollutes run_cache.
+        import os
+        import sqlite3
+        from state_store import init_state_store
+
+        sdb = Path(os.environ["BOQ_STATE_DB_PATH"])
+        if sdb.exists():
+            init_state_store(sdb)
+            conn = sqlite3.connect(sdb)
+            try:
+                assert conn.execute("SELECT COUNT(*) FROM run_cache").fetchone()[0] == 0
+            finally:
+                conn.close()
 
 
 def test_graph_retry_exhaustion_triggers_hitl() -> None:

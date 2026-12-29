@@ -301,25 +301,29 @@ def test_duplicate_element_ids_deduped_in_costing_and_partition() -> None:
     from boq_agent import partition_inventory
 
     init_rates_db()
-    dup_inv = _base_inventory(
-        [
-            ExtractedElement(
-                element_id="W-001",
-                category="wall",
-                subtype="brick_wall_200mm",
-                layer="A-WALL-BRK",
-                quantity=30.0,
-                unit="m2",
-            ),
-            ExtractedElement(
-                element_id="W-001",
-                category="wall",
-                subtype="brick_wall_200mm",
-                layer="A-WALL-BRK",
-                quantity=30.0,
-                unit="m2",
-            ),
-        ]
+    # RawCADInventory rejects duplicates on normal validation; use model_construct
+    # to verify _dedupe_elements() still protects costing/partitioning on untrusted dicts.
+    el_dup = ExtractedElement(
+        element_id="W-001",
+        category="wall",
+        subtype="brick_wall_200mm",
+        layer="A-WALL-BRK",
+        quantity=30.0,
+        unit="m2",
+    )
+    dup_inv = RawCADInventory.model_construct(
+        file_path="samples/synthetic.dxf",
+        drawing_type="dxf",
+        units_detected="m",
+        scale_factor_to_m=1.0,
+        elements=[el_dup, el_dup.model_copy()],
+        ocr_notes=[],
+        warnings=[],
+        scale_verified=False,
+        scale_source="header",
+        candidate_scale_ratios=[],
+        schedule_entries=[],
+        deduction_policy="is1200_separate_net_for_finishes",
     )
     parts = partition_inventory(dup_inv, max_items=12)
     assert sum(p.element_count for p, _ in parts) == 1

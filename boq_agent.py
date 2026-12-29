@@ -367,7 +367,14 @@ def compute_boq_from_selections(
     Returns (boq_estimate, unresolved_elements, catalog_miss_hints).
     """
     book = _require_rate_book(rate_book_id)
-    effective_currency = currency or book["currency"]
+    effective_currency = (currency or book["currency"]).strip().upper()
+    book_currency = str(book["currency"]).strip().upper()
+    if effective_currency != book_currency:
+        raise ValueError(
+            f"Currency mismatch: requested '{effective_currency}' but rate book "
+            f"'{rate_book_id}' is denominated in '{book_currency}'. "
+            "FX conversion is not supported; pass matching currency."
+        )
     wastage_on = bool(enable_wastage or book["wastage_enabled"])
 
     selection_by_el: dict[str, BOQLineSelection] = {sel.element_id: sel for sel in selections}
@@ -388,22 +395,52 @@ def compute_boq_from_selections(
         if expand_assemblies:
             asm = None
             if sel is not None and not sel.unresolved and sel.rate_code.upper().startswith("ASM-"):
-                asm = get_assembly(sel.rate_code, rate_book_id=rate_book_id)
+                candidate_asm = get_assembly(sel.rate_code, rate_book_id=rate_book_id)
+                if (
+                    candidate_asm is not None
+                    and str(candidate_asm.get("category", "")).lower() == el.category.lower()
+                ):
+                    asm = candidate_asm
+                elif candidate_asm is not None:
+                    logger.warning(
+                        "Rejecting cross-category assembly hint %s (%s) for element %s (%s)",
+                        sel.rate_code,
+                        candidate_asm.get("category"),
+                        el.element_id,
+                        el.category,
+                    )
             if asm is None:
-                asm = find_assembly_for_element(
+                candidate_asm = find_assembly_for_element(
                     el.category,
                     el.subtype,
                     el.unit,
                     assembly_hint=el.assembly_hint,
                     rate_book_id=rate_book_id,
                 )
+                if (
+                    candidate_asm is not None
+                    and str(candidate_asm.get("category", "")).lower() == el.category.lower()
+                ):
+                    asm = candidate_asm
+                elif candidate_asm is not None:
+                    logger.warning(
+                        "Rejecting cross-category element assembly_hint %s (%s) for element %s (%s)",
+                        el.assembly_hint,
+                        candidate_asm.get("category"),
+                        el.element_id,
+                        el.category,
+                    )
             if asm is not None:
-                any_assembly_expanded = True
-                missing_member = False
+                staged_children: list[BOQLineItem] = []
+                member_failed = False
                 for mem in asm["members"]:
                     child_row = get_rate_by_code(mem["child_rate_code"], rate_book_id=rate_book_id)
                     if child_row is None:
-                        missing_member = True
+                        member_failed = True
+                        break
+                    expected_unit = mem.get("unit_override") or child_row["unit"]
+                    if child_row["unit"] != expected_unit:
+                        member_failed = True
                         break
                     child_code_u = mem["child_rate_code"].upper()
                     # IS 1200 cross-feature rule: masonry core (WALL-*) uses gross area;
@@ -415,9 +452,9 @@ def compute_boq_from_selections(
                         base_qty = el.quantity
                         area_basis = "gross_area_m2"
                     child_qty = _q4(_dec(base_qty) * _dec(mem["qty_multiplier"]))
-                    items.append(
+                    staged_children.append(
                         _price_single_rate(
-                            item_no=len(items) + 1,
+                            item_no=len(items) + len(staged_children) + 1,
                             element_id=f"{el.element_id}:{mem['child_rate_code']}",
                             rate_row=child_row,
                             category=child_row["category"],
@@ -433,8 +470,11 @@ def compute_boq_from_selections(
                             assembly_code=asm["assembly_code"],
                         )
                     )
-                if not missing_member:
+                if not member_failed and staged_children:
+                    items.extend(staged_children)
+                    any_assembly_expanded = True
                     continue
+                # Atomic rollback: discard staged_children so element is never both billed and unresolved.
                 unresolved_elements.append(el.element_id)
                 catalog_miss_hints[el.element_id] = get_catalog_hints(
                     el.category, el.subtype, el.unit, rate_book_id=rate_book_id

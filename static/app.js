@@ -277,8 +277,13 @@ function renderJobsList() {
 
     const badges = makeEl("div", "badges");
     if (job.cache_hit) badges.appendChild(makeEl("span", "badge badge-cache", "CACHE HIT"));
-    const stText = job.status === "completed" ? "approved" : job.status;
-    badges.appendChild(makeEl("span", `badge badge-${job.status}`, stText));
+    const stText = job.final_status === "approved_with_override"
+      ? "override"
+      : (job.status === "completed" ? "approved" : job.status);
+    const badgeKey = job.final_status === "approved_with_override"
+      ? "approved_with_override"
+      : job.status;
+    badges.appendChild(makeEl("span", `badge badge-${badgeKey}`, stText));
     top.appendChild(badges);
 
     const meta = makeEl("div", "job-meta");
@@ -357,7 +362,9 @@ async function selectJob(jobId, autoOpenDrawer = true) {
 
 function renderTelemetry(job) {
   const rawStatus = job.status === "completed" ? (job.final_status || "approved") : (job.status || "idle");
-  telStatus.textContent = (job.cache_hit ? `${rawStatus} (CACHE HIT)` : rawStatus).toUpperCase();
+  const statusLabel = rawStatus === "approved_with_override" ? "APPROVED WITH OVERRIDE" : rawStatus.toUpperCase();
+  telStatus.textContent = job.cache_hit ? `${statusLabel} (CACHE HIT)` : statusLabel;
+  telStatus.classList.toggle("status-override", rawStatus === "approved_with_override");
   telRateBook.textContent = job.rate_book_id || (job.boq_draft && job.boq_draft.rate_book_id) || "—";
   const parts = Array.isArray(job.partitions) ? job.partitions.length : (job.boq_draft?.partition_count ?? "—");
   telPartitions.textContent = String(parts);

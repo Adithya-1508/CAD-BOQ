@@ -185,6 +185,24 @@ class GPUGuard:
                 await asyncio.wait_for(self._worker_task, timeout=10.0)
             except asyncio.TimeoutError:
                 self._worker_task.cancel()
+                try:
+                    await self._worker_task
+                except asyncio.CancelledError:
+                    pass
+        # Drain any queued items so awaiting callers never hang after shutdown.
+        if self._queue is not None:
+            while True:
+                try:
+                    pending = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if pending is not None:
+                    pending.record.status = "failed"
+                    pending.record.error = "RuntimeError: GPUGuard stopped before job execution."
+                    pending.record.finished_at = time.time()
+                    if not pending.future.done():
+                        pending.future.set_result(pending.record)
+                self._queue.task_done()
         self._worker_task = None
         logger.info("GPUGuard single-worker stopped.")
 
@@ -294,6 +312,18 @@ class GPUGuard:
         await self._queue.put(_QueueItem(record=record, coro_factory=coro_factory, future=fut))
         return record, fut
 
+    @staticmethod
+    def _resolve_timeout_sec() -> float:
+        raw = os.getenv("JOB_TIMEOUT_SECONDS", "600")
+        try:
+            val = float(raw)
+            if val <= 0:
+                raise ValueError("must be > 0")
+            return val
+        except ValueError:
+            logger.warning("Invalid JOB_TIMEOUT_SECONDS=%r; falling back to 600s.", raw)
+            return 600.0
+
     async def _worker_loop(self) -> None:
         assert self._queue is not None
         while True:
@@ -303,12 +333,13 @@ class GPUGuard:
                 break
 
             rec = item.record
-            rec.status = "running"
-            rec.started_at = time.time()
-            self._persist_job(rec)
             try:
+                rec.status = "running"
+                rec.started_at = time.time()
+                self._persist_job(rec)
+                timeout_sec = self._resolve_timeout_sec()
                 async with self.semaphore:
-                    payload = await item.coro_factory()
+                    payload = await asyncio.wait_for(item.coro_factory(), timeout=timeout_sec)
                 rec.result = payload
                 next_nodes = list(payload.get("next", []))
                 rec.next_nodes = next_nodes
@@ -316,6 +347,11 @@ class GPUGuard:
                     rec.status = "interrupted"
                 else:
                     rec.status = "completed"
+            except asyncio.TimeoutError:
+                timeout_sec = self._resolve_timeout_sec()
+                logger.error("GPU job %s (thread %s) timed out after %.1fs", rec.job_id, rec.thread_id, timeout_sec)
+                rec.status = "failed"
+                rec.error = f"JobTimeoutError: exceeded {timeout_sec:.0f}s wall-clock limit"
             except Exception as exc:
                 logger.exception("GPU job %s (thread %s) failed: %s", rec.job_id, rec.thread_id, exc)
                 rec.status = "failed"

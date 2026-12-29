@@ -44,6 +44,15 @@ def _style_header_row(ws, row_idx: int, col_count: int) -> None:
     ws.row_dimensions[row_idx].height = 24
 
 
+def _safe_excel_text(value: Any) -> Any:
+    """Neutralize Excel formula injection on untrusted string cells while leaving numbers/None intact."""
+    if not isinstance(value, str):
+        return value
+    if value.startswith(("=", "+", "-", "@")) or value.lstrip(" \t\r").startswith(("=", "+", "@")):
+        return f"'{value}"
+    return value
+
+
 def _autofit_columns(ws, min_width: int = 12, max_width: int = 48) -> None:
     for col in ws.columns:
         max_len = 0
@@ -106,11 +115,11 @@ def build_boq_workbook(
     for idx, it in enumerate(boq.items):
         r = first_data_row + idx
         ws_det.cell(row=r, column=1, value=it.item_no)
-        ws_det.cell(row=r, column=2, value=it.element_id)
-        ws_det.cell(row=r, column=3, value=it.rate_code)
-        ws_det.cell(row=r, column=4, value=it.description)
-        ws_det.cell(row=r, column=5, value=it.category)
-        ws_det.cell(row=r, column=6, value=it.unit)
+        ws_det.cell(row=r, column=2, value=_safe_excel_text(it.element_id))
+        ws_det.cell(row=r, column=3, value=_safe_excel_text(it.rate_code))
+        ws_det.cell(row=r, column=4, value=_safe_excel_text(it.description))
+        ws_det.cell(row=r, column=5, value=_safe_excel_text(it.category))
+        ws_det.cell(row=r, column=6, value=_safe_excel_text(it.unit))
         c_qty = ws_det.cell(row=r, column=7, value=float(it.quantity))
         c_wast = ws_det.cell(row=r, column=8, value=round(float(it.wastage_pct) / 100.0, 6))
         c_bqty = ws_det.cell(row=r, column=9, value=f"=ROUND(G{r}*(1+H{r}),4)")
@@ -129,7 +138,7 @@ def build_boq_workbook(
             column=13,
             value=f"=ROUND(K{r}*(1+'Executive Summary'!$B$8)*L{r},2)",
         )
-        ws_det.cell(row=r, column=14, value=it.source_note)
+        ws_det.cell(row=r, column=14, value=_safe_excel_text(it.source_note))
 
         c_qty.number_format = QTY_FMT
         c_wast.number_format = PCT_FMT
@@ -190,11 +199,11 @@ def build_boq_workbook(
     ws_exec.merge_cells("A1:D1")
 
     meta_rows = [
-        ("Project Name", boq.project_name),
-        ("Thread ID", thread_id),
-        ("Rate Book ID", boq.rate_book_id),
-        ("GST Mode", boq.gst_mode),
-        ("Blueprint SHA-256", file_sha256[:16] + "..." if len(file_sha256) > 16 else file_sha256),
+        ("Project Name", _safe_excel_text(boq.project_name)),
+        ("Thread ID", _safe_excel_text(thread_id)),
+        ("Rate Book ID", _safe_excel_text(boq.rate_book_id)),
+        ("GST Mode", _safe_excel_text(boq.gst_mode)),
+        ("Blueprint SHA-256", _safe_excel_text(file_sha256[:16] + "..." if len(file_sha256) > 16 else file_sha256)),
     ]
     for offset, (k, v) in enumerate(meta_rows, start=2):
         ws_exec.cell(row=offset, column=1, value=k).font = Font(bold=True)
@@ -290,23 +299,23 @@ def build_boq_workbook(
     _style_header_row(ws_assump, 1, 6)
 
     for a in boq.assumptions:
-        ws_assump.append(["Assumption", "-", "", "", "", a])
+        ws_assump.append(["Assumption", "-", "", "", "", _safe_excel_text(a)])
     if inventory is not None:
-        ws_assump.append(["Scale", inventory.units_detected, "", "", "", f"source={inventory.scale_source}, verified={inventory.scale_verified}, factor={inventory.scale_factor_to_m}"])
-        ws_assump.append(["Policy", "deduction_policy", "", "", "", inventory.deduction_policy])
+        ws_assump.append(["Scale", _safe_excel_text(inventory.units_detected), "", "", "", _safe_excel_text(f"source={inventory.scale_source}, verified={inventory.scale_verified}, factor={inventory.scale_factor_to_m}")])
+        ws_assump.append(["Policy", "deduction_policy", "", "", "", _safe_excel_text(inventory.deduction_policy)])
         for el in inventory.elements:
             ws_assump.append(
                 [
                     "Element",
-                    el.element_id,
+                    _safe_excel_text(el.element_id),
                     el.gross_area_m2 if el.gross_area_m2 is not None else "",
                     el.opening_deduction_m2 if el.opening_deduction_m2 else 0.0,
                     el.net_area_m2 if el.net_area_m2 is not None else "",
-                    el.dimensions_note,
+                    _safe_excel_text(el.dimensions_note),
                 ]
             )
         for w in inventory.warnings:
-            ws_assump.append(["Warning", "-", "", "", "", w])
+            ws_assump.append(["Warning", "-", "", "", "", _safe_excel_text(w)])
     _autofit_columns(ws_assump, min_width=14)
 
     # =========================================================================
@@ -322,26 +331,40 @@ def build_boq_workbook(
                 "Validation",
                 "summary",
                 "info" if validation_report.get("passed") else "error",
-                validation_report.get("audit_summary", ""),
+                _safe_excel_text(validation_report.get("audit_summary", "")),
             ]
         )
         for iss in validation_report.get("issues", []):
             ws_audit.append(
-                ["Issue", iss.get("code", ""), iss.get("severity", ""), iss.get("message", "")]
+                [
+                    "Issue",
+                    _safe_excel_text(iss.get("code", "")),
+                    _safe_excel_text(iss.get("severity", "")),
+                    _safe_excel_text(iss.get("message", "")),
+                ]
             )
     for todo in agent_todos or []:
-        ws_audit.append(["AgentTodo", todo.get("status", ""), "info", todo.get("content", "")])
+        ws_audit.append(
+            [
+                "AgentTodo",
+                _safe_excel_text(todo.get("status", "")),
+                "info",
+                _safe_excel_text(todo.get("content", "")),
+            ]
+        )
     if human_decision:
         ws_audit.append(
             [
                 "HumanDecision",
-                human_decision.get("action", ""),
+                _safe_excel_text(human_decision.get("action", "")),
                 "info",
-                f"reviewer={human_decision.get('reviewer', '')} | {human_decision.get('notes', '')}",
+                _safe_excel_text(
+                    f"reviewer={human_decision.get('reviewer', '')} | {human_decision.get('notes', '')}"
+                ),
             ]
         )
     for log_line in execution_log or []:
-        ws_audit.append(["ExecutionLog", "-", "info", log_line])
+        ws_audit.append(["ExecutionLog", "-", "info", _safe_excel_text(log_line)])
     _autofit_columns(ws_audit, min_width=14)
 
     wb.save(target)

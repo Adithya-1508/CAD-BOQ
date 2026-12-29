@@ -23,6 +23,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,12 +52,17 @@ class EvalCaseReport(BaseModel):
     retry_count: int
     first_pass_validator_ok: bool
     agent_fallback_used: bool = False
+    is_hitl_case: bool = False
+    is_alias_assisted: bool = False
     hitl_codes: list[str] = Field(default_factory=list)
     latency_sec: float
     vram_steady_mb: int | None = None
+    compute_steady_mb: int | None = None
+    steady_vram_source: Literal["compute", "ollama_ps_fallback", "device_fallback", "unavailable"] = "unavailable"
     vram_peak_mb: int | None = None
     device_peak_mb: int | None = None
     compute_peak_mb: int | None = None
+    vram_source: Literal["compute", "device_fallback", "unavailable"] = "unavailable"
     vram_budget_ok: bool | None = None
     scores: dict[str, float] = Field(default_factory=dict)
 
@@ -71,11 +78,17 @@ class EvalSummaryReport(BaseModel):
     steady_vram_mb_limit: int = 2200
     max_vram_mb: int = 2300
     total_cases: int
+    headline_vector_count: int = 0
+    overall_steady_vram_mb: int | None = None
+    steady_vram_source: Literal["compute", "ollama_ps_fallback", "device_fallback", "unavailable"] = "unavailable"
     overall_vram_peak_mb: int | None
     overall_device_peak_mb: int | None = None
     overall_compute_peak_mb: int | None = None
+    vram_source: Literal["compute", "device_fallback", "unavailable"] = "unavailable"
     all_vram_within_budget: bool | None
     agent_fallback_rate: float = 0.0
+    hitl_summary: dict[str, float] = Field(default_factory=dict)
+    alias_assisted_summary: dict[str, float] = Field(default_factory=dict)
     go_no_go_checks: dict[str, bool] = Field(default_factory=dict)
     aggregate_scores: dict[str, float]
     latency_by_modality: dict[str, dict[str, float]]
@@ -105,7 +118,9 @@ def _sample_vram_pair_mb() -> tuple[int | None, int | None]:
                     for p in procs
                     if getattr(p, "usedGpuMemory", None) is not None and int(p.usedGpuMemory) > 0
                 )
-                if procs or total_bytes > 0:
+                # Under Windows WDDM, nvmlDeviceGetComputeRunningProcesses may return rows with
+                # usedGpuMemory == 0; treat 0 as unavailable (None) and fall back to device_mb.
+                if total_bytes > 0:
                     compute_mb = int(round(total_bytes / (1024.0 * 1024.0)))
             except Exception:
                 compute_mb = None
@@ -150,6 +165,26 @@ def _sample_vram_pair_mb() -> tuple[int | None, int | None]:
     return device_mb, compute_mb
 
 
+def _query_ollama_ps_vram_mb(base_url: str | None = None, timeout: float = 2.0) -> int | None:
+    """Query Ollama GET /api/ps and sum models[].size_vram (bytes -> MiB) for WDDM steady VRAM."""
+    url = f"{(base_url or os.getenv('OLLAMA_BASE_URL', 'http://127.0.0.1:11434')).rstrip('/')}/api/ps"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        total_bytes = 0
+        for model in payload.get("models") or []:
+            if not isinstance(model, dict):
+                continue
+            size_vram = model.get("size_vram")
+            if isinstance(size_vram, (int, float)) and not isinstance(size_vram, bool) and size_vram > 0:
+                total_bytes += int(size_vram)
+        if total_bytes > 0:
+            return int(round(total_bytes / (1024.0 * 1024.0)))
+        return None
+    except Exception:
+        return None
+
+
 def _sample_vram_once_mb() -> int | None:
     """Backward-compatible single device-wide GPU memory reading in MiB."""
     device_mb, _ = _sample_vram_pair_mb()
@@ -159,9 +194,14 @@ def _sample_vram_once_mb() -> int | None:
 class PeakVRAMSampler:
     """Background daemon thread polling device-wide and compute-process VRAM at 250ms intervals."""
 
-    def __init__(self, interval_sec: float = 0.25, sampler_fn=None) -> None:
+    def __init__(self, interval_sec: float = 0.25, sampler_fn=None, ollama_ps_fn=None) -> None:
         self.interval_sec = max(0.05, float(interval_sec))
         self._sampler_fn = sampler_fn or _sample_vram_pair_mb
+        self._ollama_ps_fn = (
+            ollama_ps_fn
+            if ollama_ps_fn is not None
+            else (_query_ollama_ps_vram_mb if sampler_fn is None else None)
+        )
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.samples_mb: list[int] = []
@@ -171,6 +211,9 @@ class PeakVRAMSampler:
         self.device_peak_mb: int | None = None
         self.compute_steady_mb: int | None = None
         self.compute_peak_mb: int | None = None
+        self.steady_vram_source: Literal[
+            "compute", "ollama_ps_fallback", "device_fallback", "unavailable"
+        ] = "unavailable"
 
     def _read_pair(self) -> tuple[int | None, int | None]:
         raw = self._sampler_fn()
@@ -187,7 +230,7 @@ class PeakVRAMSampler:
             if is_initial and self.steady_mb is None:
                 self.steady_mb = dev_v
             self.samples_mb.append(dev_v)
-        if cmp_v is not None:
+        if cmp_v is not None and cmp_v > 0:
             if is_initial and self.compute_steady_mb is None:
                 self.compute_steady_mb = cmp_v
             self.compute_samples_mb.append(cmp_v)
@@ -215,6 +258,19 @@ class PeakVRAMSampler:
         self.peak_mb = max(self.samples_mb) if self.samples_mb else None
         self.device_peak_mb = self.peak_mb
         self.compute_peak_mb = max(self.compute_samples_mb) if self.compute_samples_mb else None
+        if self.compute_steady_mb is not None and self.compute_steady_mb > 0:
+            self.steady_vram_source = "compute"
+        elif self.device_peak_mb is not None and self._ollama_ps_fn is not None:
+            ps_mb = self._ollama_ps_fn()
+            if ps_mb is not None and ps_mb > 0:
+                self.compute_steady_mb = ps_mb
+                self.steady_vram_source = "ollama_ps_fallback"
+            else:
+                self.steady_vram_source = "device_fallback"
+        elif self.steady_mb is not None:
+            self.steady_vram_source = "device_fallback"
+        else:
+            self.steady_vram_source = "unavailable"
 
 
 def compute_line_item_metrics(
@@ -314,14 +370,9 @@ def evaluate_case_scores(outputs: dict[str, Any], ref: dict[str, Any]) -> dict[s
         codes_ok = (not expected_codes) or bool(expected_codes & actual_codes)
         hitl_acc = 1.0 if (paused_ok and codes_ok) else 0.0
         first_pass = 1.0 if (paused_ok and codes_ok and retries == 0) else 0.0
+        # Do NOT emit synthetic 1.0 line-item/rate/MAPE scores on HITL-pause cases.
         return {
             "schema_validity": 1.0 if paused_ok else 0.0,
-            "math_accuracy": 1.0 if paused_ok else 0.0,
-            "line_item_precision": hitl_acc,
-            "line_item_recall": hitl_acc,
-            "line_item_f1": hitl_acc,
-            "rate_mapping_accuracy": hitl_acc,
-            "total_mape_score": hitl_acc,
             "hitl_escalation_accuracy": hitl_acc,
             "first_pass_validator_ok": first_pass,
             "retry_efficiency": round(max(0.0, 1.0 - (retries / 3.0)), 4),
@@ -358,41 +409,66 @@ def compute_go_no_go_checks(
     overall_vram_peak_mb: int | None,
     max_vram_mb: int,
     ref_by_name: dict[str, dict[str, Any]],
+    mode: Literal["offline_deterministic", "live_llm", "offline_live_llm"] = "offline_live_llm",
+    overall_steady_vram_mb: int | None = None,
+    steady_vram_mb_limit: int = 2200,
+    subset: str = "all",
 ) -> dict[str, bool]:
-    vec_non_hitl = [
-        c for c in cases
-        if c.modality == "vector" and not ref_by_name.get(c.case_name, {}).get("expects_hitl_interrupt", False)
-    ]
-    hitl_cases = [
-        c for c in cases
-        if ref_by_name.get(c.case_name, {}).get("expects_hitl_interrupt", False)
-    ]
+    def _is_hitl(c: EvalCaseReport) -> bool:
+        return bool(c.is_hitl_case or ref_by_name.get(c.case_name, {}).get("expects_hitl_interrupt", False))
 
-    vec_f1 = (
-        sum(c.scores.get("line_item_f1", 0.0) for c in vec_non_hitl) / len(vec_non_hitl)
-        if vec_non_hitl else 1.0
+    def _is_alias(c: EvalCaseReport) -> bool:
+        return bool(c.is_alias_assisted or ref_by_name.get(c.case_name, {}).get("suggested_aliases"))
+
+    vec_clean = [c for c in cases if c.modality == "vector" and not _is_hitl(c) and not _is_alias(c)]
+    hitl_cases = [c for c in cases if _is_hitl(c)]
+    manifest_has_hitl = any(bool(v.get("expects_hitl_interrupt", False)) for v in ref_by_name.values())
+
+    vec_f1_ok = (
+        (sum(c.scores.get("line_item_f1", 0.0) for c in vec_clean) / len(vec_clean)) >= 0.90
+        if vec_clean
+        else False
     )
-    vec_rate = (
-        sum(c.scores.get("rate_mapping_accuracy", 0.0) for c in vec_non_hitl) / len(vec_non_hitl)
-        if vec_non_hitl else 1.0
+    vec_rate_ok = (
+        (sum(c.scores.get("rate_mapping_accuracy", 0.0) for c in vec_clean) / len(vec_clean)) >= 0.90
+        if vec_clean
+        else False
     )
-    # First-pass rate checked over vector cases in deterministic mode, all cases otherwise.
-    fp_pool = vec_non_hitl + hitl_cases if vec_non_hitl else cases
-    first_pass_rate = (
-        sum(1.0 for c in fp_pool if c.first_pass_validator_ok) / len(fp_pool)
-        if fp_pool else 1.0
+    fp_pool = vec_clean
+    first_pass_ok = (
+        (sum(1.0 for c in fp_pool if c.first_pass_validator_ok) / len(fp_pool)) >= 0.95
+        if fp_pool
+        else False
     )
-    hitl_recall = (
-        sum(c.scores.get("hitl_escalation_accuracy", 0.0) for c in hitl_cases) / len(hitl_cases)
-        if hitl_cases else 1.0
-    )
-    vram_ok = True if overall_vram_peak_mb is None else (overall_vram_peak_mb <= max_vram_mb)
+    if hitl_cases:
+        hitl_ok = (sum(c.scores.get("hitl_escalation_accuracy", 0.0) for c in hitl_cases) / len(hitl_cases)) == 1.0
+    else:
+        hitl_ok = (not manifest_has_hitl) and (subset == "baseline") and bool(cases)
+
+    if mode == "offline_deterministic":
+        fallback_ok = True
+        steady_ok = True
+        vram_ok = True
+    else:
+        fallback_ok = (
+            all(not c.agent_fallback_used for c in vec_clean)
+            if vec_clean
+            else False
+        )
+        steady_ok = (
+            overall_steady_vram_mb is not None and overall_steady_vram_mb <= steady_vram_mb_limit
+        )
+        vram_ok = (
+            overall_vram_peak_mb is not None and overall_vram_peak_mb <= max_vram_mb
+        )
 
     return {
-        "vector_line_item_f1_ge_0_90": vec_f1 >= 0.90,
-        "vector_rate_mapping_ge_0_90": vec_rate >= 0.90,
-        "first_pass_validator_ge_0_95": first_pass_rate >= 0.95,
-        "hitl_escalation_recall_eq_1_00": hitl_recall == 1.0,
+        "vector_line_item_f1_ge_0_90": vec_f1_ok,
+        "vector_rate_mapping_ge_0_90": vec_rate_ok,
+        "first_pass_validator_ge_0_95": first_pass_ok,
+        "hitl_escalation_recall_eq_1_00": hitl_ok,
+        "agent_fallback_rate_ok": fallback_ok,
+        "steady_vram_within_budget": steady_ok,
         "vram_within_budget": vram_ok,
     }
 
@@ -424,6 +500,7 @@ def _load_examples(subset: str = "all") -> list[dict[str, Any]]:
                     "expected_hitl_codes": meta.get("expected_hitl_codes", []),
                     "expected_max_retries": int(meta.get("expected_max_retries", 2)),
                     "expected_min_elements": meta.get("expected_min_elements"),
+                    "suggested_aliases": meta.get("suggested_aliases", []),
                 },
             }
         )
@@ -558,7 +635,7 @@ def _run_live_case(inputs: dict[str, Any], *, run_vision: bool = True) -> dict[s
         result = run_boq_workflow(
             file_path=inputs["file_path"],
             project_name=inputs.get("project_name", "Eval Case"),
-            thread_id=f"eval-{inputs['case_name'].replace('.', '-')}",
+            thread_id=f"eval-{inputs['case_name'].replace('.', '-')}-{uuid.uuid4().hex[:8]}",
             run_vision=run_vision,
             client_id=client_id,
         )
@@ -589,11 +666,53 @@ def build_summary_report(
         for c in case_reports
         if c.device_peak_mb is not None or c.vram_peak_mb is not None
     ]
-    compute_peaks = [c.compute_peak_mb for c in case_reports if c.compute_peak_mb is not None]
+    compute_peaks = [c.compute_peak_mb for c in case_reports if c.compute_peak_mb is not None and c.compute_peak_mb > 0]
+    compute_steady_vals = [
+        c.compute_steady_mb for c in case_reports if c.compute_steady_mb is not None and c.compute_steady_mb > 0
+    ]
+    device_steady_vals = [c.vram_steady_mb for c in case_reports if c.vram_steady_mb is not None]
     overall_device_peak = max(device_peaks) if device_peaks else overall_peak
     overall_compute_peak = max(compute_peaks) if compute_peaks else None
-    gating_peak = overall_compute_peak if overall_compute_peak is not None else overall_peak
+    if compute_steady_vals:
+        overall_steady_vram: int | None = max(compute_steady_vals)
+        steady_sources = {
+            c.steady_vram_source
+            for c in case_reports
+            if c.compute_steady_mb is not None and c.compute_steady_mb > 0
+        }
+        steady_vram_source: Literal["compute", "ollama_ps_fallback", "device_fallback", "unavailable"] = (
+            "ollama_ps_fallback" if "ollama_ps_fallback" in steady_sources else "compute"
+        )
+    elif device_steady_vals:
+        overall_steady_vram = max(device_steady_vals)
+        steady_vram_source = "device_fallback"
+    else:
+        overall_steady_vram = None
+        steady_vram_source = "unavailable"
+    if overall_compute_peak is not None:
+        vram_source: Literal["compute", "device_fallback", "unavailable"] = "compute"
+        gating_peak: int | None = overall_compute_peak
+    elif overall_device_peak is not None:
+        vram_source = "device_fallback"
+        gating_peak = overall_device_peak
+    else:
+        vram_source = "unavailable"
+        gating_peak = None
     all_vram_ok = None if gating_peak is None else (gating_peak <= max_vram_mb)
+
+    hitl_cases = [
+        c for c in case_reports
+        if c.is_hitl_case or ref_by_name.get(c.case_name, {}).get("expects_hitl_interrupt", False)
+    ]
+    alias_cases = [
+        c for c in case_reports
+        if c.is_alias_assisted or ref_by_name.get(c.case_name, {}).get("suggested_aliases")
+    ]
+    clean_cases = [
+        c for c in case_reports
+        if c not in hitl_cases and c not in alias_cases
+    ]
+    headline_vector_count = sum(1 for c in clean_cases if c.modality == "vector")
 
     score_keys = [
         "schema_validity",
@@ -607,10 +726,39 @@ def build_summary_report(
         "first_pass_validator_ok",
         "retry_efficiency",
     ]
+    # Aggregate non-HITL, non-alias-assisted cases separately from HITL/alias sub-metrics.
     agg_scores: dict[str, float] = {}
     for k in score_keys:
-        vals = [c.scores.get(k, 0.0) for c in case_reports if k in c.scores]
+        pool = hitl_cases if k == "hitl_escalation_accuracy" and hitl_cases else clean_cases
+        vals = [c.scores.get(k, 0.0) for c in pool if k in c.scores]
         agg_scores[k] = round(sum(vals) / len(vals), 4) if vals else 0.0
+
+    hitl_summary: dict[str, float] = {}
+    if hitl_cases:
+        hitl_summary = {
+            "count": float(len(hitl_cases)),
+            "hitl_escalation_accuracy": round(
+                sum(c.scores.get("hitl_escalation_accuracy", 0.0) for c in hitl_cases) / len(hitl_cases), 4
+            ),
+            "first_pass_validator_ok": round(
+                sum(1.0 for c in hitl_cases if c.first_pass_validator_ok) / len(hitl_cases), 4
+            ),
+        }
+
+    alias_summary: dict[str, float] = {}
+    if alias_cases:
+        alias_summary = {
+            "count": float(len(alias_cases)),
+            "line_item_f1": round(
+                sum(c.scores.get("line_item_f1", 0.0) for c in alias_cases) / len(alias_cases), 4
+            ),
+            "rate_mapping_accuracy": round(
+                sum(c.scores.get("rate_mapping_accuracy", 0.0) for c in alias_cases) / len(alias_cases), 4
+            ),
+            "first_pass_validator_ok": round(
+                sum(1.0 for c in alias_cases if c.first_pass_validator_ok) / len(alias_cases), 4
+            ),
+        }
 
     latency_by_modality: dict[str, dict[str, float]] = {}
     for mod in ("vector", "raster", "mixed"):
@@ -627,6 +775,10 @@ def build_summary_report(
         overall_vram_peak_mb=gating_peak,
         max_vram_mb=max_vram_mb,
         ref_by_name=ref_by_name,
+        mode=mode,
+        overall_steady_vram_mb=overall_steady_vram,
+        steady_vram_mb_limit=steady_vram_mb_limit,
+        subset=subset,
     )
     return EvalSummaryReport(
         timestamp=datetime.now(timezone.utc).isoformat(),
@@ -637,11 +789,17 @@ def build_summary_report(
         steady_vram_mb_limit=steady_vram_mb_limit,
         max_vram_mb=max_vram_mb,
         total_cases=len(case_reports),
+        headline_vector_count=headline_vector_count,
+        overall_steady_vram_mb=overall_steady_vram,
+        steady_vram_source=steady_vram_source,
         overall_vram_peak_mb=gating_peak,
         overall_device_peak_mb=overall_device_peak,
         overall_compute_peak_mb=overall_compute_peak,
+        vram_source=vram_source,
         all_vram_within_budget=all_vram_ok,
         agent_fallback_rate=fallback_rate,
+        hitl_summary=hitl_summary,
+        alias_assisted_summary=alias_summary,
         go_no_go_checks=checks,
         aggregate_scores=agg_scores,
         latency_by_modality=latency_by_modality,
@@ -862,6 +1020,8 @@ def main() -> None:
             dt = round(time.perf_counter() - t0, 3)
             out["_latency_sec"] = dt
             out["_vram_steady_mb"] = sampler.steady_mb
+            out["_compute_steady_mb"] = sampler.compute_steady_mb
+            out["_steady_vram_source"] = sampler.steady_vram_source
             out["_vram_peak_mb"] = sampler.peak_mb
             out["_device_peak_mb"] = sampler.device_peak_mb
             out["_compute_peak_mb"] = sampler.compute_peak_mb
@@ -907,7 +1067,15 @@ def main() -> None:
             peak = out.get("_vram_peak_mb")
             dev_peak = out.get("_device_peak_mb", peak)
             cmp_peak = out.get("_compute_peak_mb")
-            gating = cmp_peak if cmp_peak is not None else peak
+            if cmp_peak is not None and cmp_peak > 0:
+                case_src: Literal["compute", "device_fallback", "unavailable"] = "compute"
+                gating = cmp_peak
+            elif dev_peak is not None:
+                case_src = "device_fallback"
+                gating = dev_peak
+            else:
+                case_src = "unavailable"
+                gating = None
             case_reports.append(
                 EvalCaseReport(
                     case_name=cname,
@@ -917,12 +1085,17 @@ def main() -> None:
                     retry_count=int(out.get("retry_count", 0)),
                     first_pass_validator_ok=sc["first_pass_validator_ok"] == 1.0,
                     agent_fallback_used=bool(out.get("agent_fallback_used", False)),
+                    is_hitl_case=bool(ref.get("expects_hitl_interrupt", False)),
+                    is_alias_assisted=bool(inp.get("suggested_aliases")),
                     hitl_codes=_extract_hitl_codes(out),
                     latency_sec=float(out.get("_latency_sec", 0.0)),
                     vram_steady_mb=out.get("_vram_steady_mb"),
+                    compute_steady_mb=out.get("_compute_steady_mb"),
+                    steady_vram_source=out.get("_steady_vram_source", "unavailable"),
                     vram_peak_mb=peak,
                     device_peak_mb=dev_peak,
                     compute_peak_mb=cmp_peak,
+                    vram_source=case_src,
                     vram_budget_ok=(None if gating is None else gating <= args.max_vram_mb),
                     scores=sc,
                 )
@@ -935,16 +1108,28 @@ def main() -> None:
             t0 = time.perf_counter()
             if args.deterministic:
                 out = _run_deterministic_case(inp)
-                steady_mb, peak_mb, dev_peak, cmp_peak = None, None, None, None
+                steady_mb, cmp_steady, steady_src, peak_mb, dev_peak, cmp_peak = (
+                    None, None, "unavailable", None, None, None
+                )
             else:
                 with PeakVRAMSampler(interval_sec=0.25) as sampler:
                     out = _run_live_case(inp, run_vision=not args.skip_vision)
                 steady_mb = sampler.steady_mb
+                cmp_steady = sampler.compute_steady_mb
+                steady_src = sampler.steady_vram_source
                 peak_mb = sampler.peak_mb
                 dev_peak = sampler.device_peak_mb
                 cmp_peak = sampler.compute_peak_mb
             dt = round(time.perf_counter() - t0, 3)
-            gating = cmp_peak if cmp_peak is not None else peak_mb
+            if cmp_peak is not None and cmp_peak > 0:
+                case_src = "compute"
+                gating = cmp_peak
+            elif dev_peak is not None:
+                case_src = "device_fallback"
+                gating = dev_peak
+            else:
+                case_src = "unavailable"
+                gating = None
             sc = evaluate_case_scores(out, ref)
             case_reports.append(
                 EvalCaseReport(
@@ -955,12 +1140,17 @@ def main() -> None:
                     retry_count=int(out.get("retry_count", 0)),
                     first_pass_validator_ok=sc["first_pass_validator_ok"] == 1.0,
                     agent_fallback_used=bool(out.get("agent_fallback_used", False)),
+                    is_hitl_case=bool(ref.get("expects_hitl_interrupt", False)),
+                    is_alias_assisted=bool(inp.get("suggested_aliases")),
                     hitl_codes=_extract_hitl_codes(out),
                     latency_sec=dt,
                     vram_steady_mb=steady_mb,
+                    compute_steady_mb=cmp_steady,
+                    steady_vram_source=steady_src,
                     vram_peak_mb=peak_mb,
                     device_peak_mb=dev_peak,
                     compute_peak_mb=cmp_peak,
+                    vram_source=case_src,
                     vram_budget_ok=(None if gating is None else gating <= args.max_vram_mb),
                     scores=sc,
                 )
@@ -989,11 +1179,18 @@ def main() -> None:
             f"rate={c.scores.get('rate_mapping_accuracy', 0.0):.2f} "
             f"fp={int(c.first_pass_validator_ok)} dev={c.device_peak_mb}MiB cmp={c.compute_peak_mb}MiB"
         )
-    print(f"\nAggregate: {json.dumps(summary.aggregate_scores)}")
+    print(f"\nHeadline clean vector cases: {summary.headline_vector_count}")
+    print(f"Aggregate (clean): {json.dumps(summary.aggregate_scores)}")
+    if summary.hitl_summary:
+        print(f"HITL sub-metric: {json.dumps(summary.hitl_summary)}")
+    if summary.alias_assisted_summary:
+        print(f"Alias-assisted sub-metric: {json.dumps(summary.alias_assisted_summary)}")
     print(f"Latency by modality: {json.dumps(summary.latency_by_modality)}")
     print(
-        f"Peak VRAM: device={summary.overall_device_peak_mb} MiB | "
-        f"compute={summary.overall_compute_peak_mb} MiB (limit {args.max_vram_mb} MiB)"
+        f"VRAM ({summary.vram_source}): steady={summary.overall_steady_vram_mb} MiB "
+        f"({summary.steady_vram_source}, limit {args.steady_vram_mb}) | "
+        f"device={summary.overall_device_peak_mb} MiB | "
+        f"compute={summary.overall_compute_peak_mb} MiB (peak limit {args.max_vram_mb} MiB)"
     )
     print(f"Agent fallback rate: {summary.agent_fallback_rate:.2%}")
     print(f"Go/No-Go: {json.dumps(summary.go_no_go_checks)}")

@@ -27,3 +27,7 @@ eval_reports/*.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Real-world audit inputs & outputs (never commit)
+real_world_inputs/
+real_world_audit/

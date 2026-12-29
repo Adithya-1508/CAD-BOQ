@@ -105,9 +105,11 @@ def test_peak_vram_sampler_and_cpu_only_fallback() -> None:
                 retry_count=0,
                 first_pass_validator_ok=True,
                 latency_sec=0.2,
+                vram_steady_mb=2050,
                 vram_peak_mb=dual.device_peak_mb,
                 device_peak_mb=dual.device_peak_mb,
                 compute_peak_mb=dual.compute_peak_mb,
+                vram_source="compute",
                 vram_budget_ok=True,
                 scores={"line_item_f1": 1.0, "rate_mapping_accuracy": 1.0},
             )
@@ -120,7 +122,10 @@ def test_peak_vram_sampler_and_cpu_only_fallback() -> None:
     )
     assert rep.overall_device_peak_mb == 4088
     assert rep.overall_compute_peak_mb == 2002
+    assert rep.vram_source == "compute"
     assert rep.go_no_go_checks["vram_within_budget"] is True
+    assert rep.go_no_go_checks["steady_vram_within_budget"] is True
+    assert rep.go_no_go_checks["agent_fallback_rate_ok"] is True
 
 
 def test_go_no_go_flags_vram_breach() -> None:
@@ -160,7 +165,13 @@ def test_go_no_go_flags_vram_breach() -> None:
         overall_vram_peak_mb=2450,
         max_vram_mb=2300,
         ref_by_name=ref,
+        mode="offline_live_llm",
+        overall_steady_vram_mb=2100,
+        steady_vram_mb_limit=2200,
+        subset="all",
     )
     assert checks["vector_line_item_f1_ge_0_90"] is True
     assert checks["hitl_escalation_recall_eq_1_00"] is True
+    assert checks["agent_fallback_rate_ok"] is True
+    assert checks["steady_vram_within_budget"] is True
     assert checks["vram_within_budget"] is False

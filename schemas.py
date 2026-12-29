@@ -70,10 +70,10 @@ class ExtractedElement(BaseModel):
     category: ElementCategory
     subtype: str = Field(..., description="e.g., brick_wall_200mm, flush_door_900mm")
     layer: str = Field(default="UNKNOWN")
-    quantity: float = Field(..., gt=0, description="Measured quantity in canonical metric unit")
+    quantity: float = Field(..., gt=0, allow_inf_nan=False, description="Measured quantity in canonical metric unit")
     unit: UnitType
     dimensions_note: str = Field(default="", description="e.g., L=4.5m x H=3.0m")
-    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0, allow_inf_nan=False)
     source: Literal["dxf_vector", "pdf_vector", "yolo", "ocr", "inferred"] = "dxf_vector"
     # Feature 001 additive fields
     zone: str = Field(default="DEFAULT", description="Optional zone/wing identifier for partitioning")
@@ -81,12 +81,25 @@ class ExtractedElement(BaseModel):
         default=None, description="Optional composite assembly code hint, e.g., ASM-WALL-BRK-115"
     )
     # Feature 002 additive geometry / IS 1200 deduction / schedule fields
-    gross_area_m2: float | None = None
-    opening_deduction_m2: float = 0.0
-    net_area_m2: float | None = None
-    width_m: float | None = None
-    height_m: float | None = None
+    gross_area_m2: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    opening_deduction_m2: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    net_area_m2: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    width_m: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    height_m: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     schedule_tag: str | None = None
+
+    @model_validator(mode="after")
+    def validate_area_bounds(self) -> "ExtractedElement":
+        if (
+            self.gross_area_m2 is not None
+            and self.net_area_m2 is not None
+            and self.net_area_m2 > self.gross_area_m2 + 1e-6
+        ):
+            raise ValueError(
+                f"Element '{self.element_id}': net_area_m2 ({self.net_area_m2}) "
+                f"cannot exceed gross_area_m2 ({self.gross_area_m2})."
+            )
+        return self
 
 
 class RawCADInventory(BaseModel):
@@ -97,7 +110,7 @@ class RawCADInventory(BaseModel):
     file_path: str
     drawing_type: Literal["dxf", "pdf_vector", "pdf_raster"]
     units_detected: Literal["mm", "cm", "m", "ft", "in", "unknown"] = "m"
-    scale_factor_to_m: float = Field(default=1.0, gt=0)
+    scale_factor_to_m: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     elements: list[ExtractedElement] = Field(default_factory=list)
     ocr_notes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -107,6 +120,18 @@ class RawCADInventory(BaseModel):
     candidate_scale_ratios: list[ScaleCandidate] = Field(default_factory=list)
     schedule_entries: list[ScheduleEntry] = Field(default_factory=list)
     deduction_policy: str = "is1200_separate_net_for_finishes"
+
+    @model_validator(mode="after")
+    def validate_unique_element_ids(self) -> "RawCADInventory":
+        seen: set[str] = set()
+        dups: list[str] = []
+        for el in self.elements:
+            if el.element_id in seen:
+                dups.append(el.element_id)
+            seen.add(el.element_id)
+        if dups:
+            raise ValueError(f"Duplicate element_id(s) in RawCADInventory: {sorted(set(dups))}")
+        return self
 
 
 # --- Feature 001: Mapping-Only LLM Selections, Partitions, Assemblies & Rate Books ---
@@ -127,10 +152,10 @@ class BOQLineSelection(BaseModel):
         validation_alias=AliasChoices("rate_code", "rate_id"),
         description="Canonical rate_code from rates.db (or assembly_code when expanding assemblies)",
     )
-    quantity: float = Field(..., gt=0)
+    quantity: float = Field(..., gt=0, allow_inf_nan=False)
     unit: UnitType
     notes: str = Field(default="")
-    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0, allow_inf_nan=False)
     unresolved: bool = Field(
         default=False,
         description="Set True when no credible catalog rate matches; triggers CATALOG_MISS_REVIEW HITL.",
@@ -199,15 +224,15 @@ class BOQLineItem(BaseModel):
     description: str
     category: ElementCategory
     unit: UnitType
-    quantity: float = Field(..., gt=0)
-    unit_rate: float = Field(..., ge=0)
-    total_price: float = Field(..., ge=0)
+    quantity: float = Field(..., gt=0, allow_inf_nan=False)
+    unit_rate: float = Field(..., ge=0, allow_inf_nan=False)
+    total_price: float = Field(..., ge=0, allow_inf_nan=False)
     source_note: str = Field(default="")
     # Feature 001 additive fields (defaults preserve full backward compatibility)
-    wastage_pct: float = Field(default=0.0, ge=0.0, le=50.0)
-    wastage_qty: float = Field(default=0.0, ge=0.0)
-    gst_pct: float = Field(default=18.0, ge=0.0, le=28.0)
-    gst_amount: float = Field(default=0.0, ge=0.0)
+    wastage_pct: float = Field(default=0.0, ge=0.0, le=50.0, allow_inf_nan=False)
+    wastage_qty: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    gst_pct: float = Field(default=18.0, ge=0.0, le=28.0, allow_inf_nan=False)
+    gst_amount: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     parent_element_id: str | None = None
     assembly_code: str | None = None
     rate_book_id: str = Field(default="IN-BASE-2026")
@@ -233,12 +258,12 @@ class BOQEstimate(BaseModel):
     project_name: str = Field(default="Untitled CAD Project")
     currency: str = Field(default="INR")
     items: list[BOQLineItem] = Field(default_factory=list)
-    subtotal: float = Field(..., ge=0)
-    contingency_pct: float = Field(default=5.0, ge=0.0, le=30.0)
-    contingency_amount: float = Field(..., ge=0)
-    tax_pct: float = Field(default=18.0, ge=0.0, le=30.0)
-    tax_amount: float = Field(..., ge=0)
-    grand_total: float = Field(..., ge=0)
+    subtotal: float = Field(..., ge=0, allow_inf_nan=False)
+    contingency_pct: float = Field(default=5.0, ge=0.0, le=30.0, allow_inf_nan=False)
+    contingency_amount: float = Field(..., ge=0, allow_inf_nan=False)
+    tax_pct: float = Field(default=18.0, ge=0.0, le=30.0, allow_inf_nan=False)
+    tax_amount: float = Field(..., ge=0, allow_inf_nan=False)
+    grand_total: float = Field(..., ge=0, allow_inf_nan=False)
     assumptions: list[str] = Field(default_factory=list)
     # Feature 001 additive metadata fields
     rate_book_id: str = Field(default="IN-BASE-2026")
@@ -246,6 +271,18 @@ class BOQEstimate(BaseModel):
     wastage_enabled: bool = False
     assemblies_expanded: bool = False
     partition_count: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def validate_unique_item_nos(self) -> "BOQEstimate":
+        seen: set[int] = set()
+        dups: list[int] = []
+        for it in self.items:
+            if it.item_no in seen:
+                dups.append(it.item_no)
+            seen.add(it.item_no)
+        if dups:
+            raise ValueError(f"Duplicate item_no(s) in BOQEstimate: {sorted(set(dups))}")
+        return self
 
 
 class ValidationIssue(BaseModel):
@@ -362,6 +399,12 @@ class HumanDecision(BaseModel):
     override_boq: BOQEstimate | None = None
     layer_aliases: list[LayerAlias] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def validate_override_payload(self) -> "HumanDecision":
+        if self.action == "override_items" and self.override_boq is None:
+            raise ValueError("override_boq is required when action='override_items'.")
+        return self
+
 
 class GenerateBOQRequest(BaseModel):
     """Request body for POST /generate-boq."""
@@ -449,7 +492,7 @@ class BOQWorkflowState(TypedDict, total=False):
     human_decision: dict[str, Any] | None
 
     # Final output & telemetry
-    final_status: Literal["pending", "approved", "rejected", "failed"]
+    final_status: Literal["pending", "approved", "approved_with_override", "rejected", "failed"]
     output_artifacts: dict[str, str]
     overlay_artifacts: dict[str, str]
     cache_hit: bool

@@ -241,7 +241,7 @@ def test_sqlite_checkpointer_survives_fresh_graph_instance(
         resumed = graph2.invoke(None, config=config)
         final_snap = graph2.get_state(config)
         assert final_snap.next == ()
-        assert resumed["final_status"] == "approved"
+        assert resumed["final_status"] == "approved_with_override"
         assert Path(resumed["output_artifacts"]["xlsx"]).exists()
         assert Path(resumed["output_artifacts"]["svg"]).exists()
 
