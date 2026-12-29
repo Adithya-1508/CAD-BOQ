@@ -24,8 +24,8 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
 from boq_agent import run_boq_estimator
-from export_xlsx import build_boq_workbook
-from gpu_guard import flush_cuda_cache, get_vram_snapshot
+from export_xlsx import _safe_excel_text, build_boq_workbook
+from gpu_guard import flush_cuda_cache, get_vram_snapshot, safe_env_int
 from intake_chain import intake_chain
 from overlay_renderer import render_traceability_overlay
 from rates_db import DEFAULT_RATE_BOOK_ID, get_rate_book, list_rate_books
@@ -117,6 +117,10 @@ def _run_boq_estimator_node(state: BOQWorkflowState) -> dict[str, Any]:
     return {
         **out,
         "retry_count": retry_count,
+        # Feature 010 (H5/#5): Never leak HITL override relaxation into subsequent agent retry loops.
+        "override_validation_pending": False,
+        "overridden_element_ids": [],
+        "validated_with_override": False,
         "vram_peaks_mb": [vram],
         "execution_log": [
             f"boq_estimator_node: mode={out['agent_mode']}, fallback={out.get('agent_fallback_used', False)}, "
@@ -132,7 +136,8 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
     inv = RawCADInventory.model_validate(state["raw_inventory"])
     boq = BOQEstimate.model_validate(state["boq_draft"])
     decision = state.get("human_decision") or {}
-    allow_override = decision.get("action") == "override_items"
+    # Feature 010 (H5/#5): Single-pass override relaxation; never stays active past this validation call.
+    allow_override = bool(state.get("override_validation_pending", False))
     allow_unit_override = bool(decision.get("allow_unit_override", True)) if allow_override else False
     overridden_ids = list(state.get("overridden_element_ids") or []) if allow_override else []
     skip_audit = bool(state.get("skip_llm_audit", False))
@@ -153,7 +158,7 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
     errors = format_validation_errors(report)
     repair_item_nos = extract_failing_item_nos(report)
     retry_count = int(state.get("retry_count", 0))
-    max_retries = int(state.get("max_retries", int(os.getenv("MAX_RETRIES", "2"))))
+    max_retries = int(state.get("max_retries", safe_env_int("MAX_RETRIES", 2, min_val=0)))
     non_retryable = has_non_retryable_error(report)
     needs_hitl = (not report.passed) and (non_retryable or retry_count >= max_retries)
     overlay_artifacts: dict[str, str] = dict(state.get("overlay_artifacts") or {})
@@ -177,6 +182,8 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
         "validation_errors": errors,
         "repair_target_item_nos": repair_item_nos,
         "requires_human_approval": needs_hitl,
+        "override_validation_pending": False,
+        "validated_with_override": bool(allow_override and report.passed),
         "overlay_artifacts": overlay_artifacts,
         "vram_peaks_mb": [vram],
         "execution_log": [
@@ -226,11 +233,17 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
         for new_it in decision.override_boq.items:
             old_it = prev_items.get(new_it.element_id)
             qty_changed = old_it is not None and abs(float(old_it.get("quantity", 0.0)) - new_it.quantity) > 1e-3
+            rate_changed = old_it is not None and abs(float(old_it.get("unit_rate", 0.0)) - new_it.unit_rate) > 1e-2
+            cat_changed = (
+                old_it is not None and str(old_it.get("category", "")).lower() != new_it.category.lower()
+            )
             if (
                 old_it is None
                 or old_it.get("rate_code") != new_it.rate_code
                 or old_it.get("unit") != new_it.unit
                 or qty_changed
+                or rate_changed
+                or cat_changed
             ):
                 overridden_ids.append(new_it.element_id)
             if old_it is None or old_it.get("rate_code") != new_it.rate_code or old_it.get("unit") != new_it.unit:
@@ -252,17 +265,31 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
                 notes=decision.notes,
                 client_id=client_id,
             )
+        # Feature 010 (#9): Selectively clear ONLY unresolved elements actually present in override_boq.
+        resolved_ids = {
+            (it.parent_element_id or it.element_id) for it in decision.override_boq.items
+        }
+        remaining_unresolved = [
+            eid for eid in (state.get("unresolved_elements") or []) if eid not in resolved_ids
+        ]
         updates["boq_draft"] = decision.override_boq.model_dump()
         updates["overridden_element_ids"] = sorted(set(overridden_ids))
+        updates["override_validation_pending"] = True
         updates["validation_errors"] = []
         updates["repair_target_item_nos"] = []
-        updates["unresolved_elements"] = []
+        updates["unresolved_elements"] = remaining_unresolved
     elif decision.action == "reestimate":
         updates["retry_count"] = 0
         updates["validation_errors"] = []
         updates["repair_target_item_nos"] = []
+        updates["overridden_element_ids"] = []
+        updates["override_validation_pending"] = False
+        updates["validated_with_override"] = False
     elif decision.action == "reject":
+        updates["override_validation_pending"] = False
         updates["final_status"] = "rejected"
+    else:
+        updates["override_validation_pending"] = False
     return updates
 
 
@@ -287,8 +314,15 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
 
     vrep = state.get("validation_report")
     validation_ok = isinstance(vrep, dict) and vrep.get("passed") is True
+    decision = state.get("human_decision") or {}
+    validated_with_override = bool(state.get("validated_with_override", False))
+    used_override_action = decision.get("action") == "override_items"
+    # Feature 010 (C1 Option A / H5): Every override_items completion (and any failed-validation approve)
+    # terminates as approved_with_override and is strictly excluded from run_cache.
     final_status: Literal["approved", "approved_with_override"] = (
-        "approved" if validation_ok else "approved_with_override"
+        "approved"
+        if (validation_ok and not validated_with_override and not used_override_action)
+        else "approved_with_override"
     )
 
     json_payload = {
@@ -307,6 +341,7 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         "human_decision": state.get("human_decision"),
         "agent_todos": state.get("agent_todos", []),
         "agent_fallback_used": bool(state.get("agent_fallback_used", False)),
+        "bridge_substitutions": state.get("bridge_substitutions", []),
         "agent_steps": int(state.get("agent_steps", 0)),
         "partition_telemetry": state.get("partition_telemetry", []),
         "retry_count": int(state.get("retry_count", 0)),
@@ -333,25 +368,49 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
             writer.writerow(
                 [
                     it.item_no,
-                    it.element_id,
-                    it.rate_code,
-                    it.description,
-                    it.category,
-                    it.unit,
+                    _safe_excel_text(it.element_id),
+                    _safe_excel_text(it.rate_code),
+                    _safe_excel_text(it.description),
+                    _safe_excel_text(it.category),
+                    _safe_excel_text(it.unit),
                     it.quantity,
                     it.unit_rate,
                     it.total_price,
-                    boq.currency,
+                    _safe_excel_text(boq.currency),
                 ]
             )
-        writer.writerow(["", "", "", "SUBTOTAL", "", "", "", "", boq.subtotal, boq.currency])
+        writer.writerow(["", "", "", _safe_excel_text("SUBTOTAL"), "", "", "", "", boq.subtotal, _safe_excel_text(boq.currency)])
         writer.writerow(
-            ["", "", "", f"CONTINGENCY ({boq.contingency_pct}%)", "", "", "", "", boq.contingency_amount, boq.currency]
+            [
+                "",
+                "",
+                "",
+                _safe_excel_text(f"CONTINGENCY ({boq.contingency_pct}%)"),
+                "",
+                "",
+                "",
+                "",
+                boq.contingency_amount,
+                _safe_excel_text(boq.currency),
+            ]
         )
         writer.writerow(
-            ["", "", "", f"GST/TAX ({boq.tax_pct}% - {boq.gst_mode})", "", "", "", "", boq.tax_amount, boq.currency]
+            [
+                "",
+                "",
+                "",
+                _safe_excel_text(f"GST/TAX ({boq.tax_pct}% - {boq.gst_mode})"),
+                "",
+                "",
+                "",
+                "",
+                boq.tax_amount,
+                _safe_excel_text(boq.currency),
+            ]
         )
-        writer.writerow(["", "", "", "GRAND TOTAL", "", "", "", "", boq.grand_total, boq.currency])
+        writer.writerow(
+            ["", "", "", _safe_excel_text("GRAND TOTAL"), "", "", "", "", boq.grand_total, _safe_excel_text(boq.currency)]
+        )
 
     # Feature 003: Formula-live 4-tab .xlsx deliverable + CPU .svg visual traceability overlay
     build_boq_workbook(
@@ -388,6 +447,8 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         and not bool(state.get("force_math_fault_once", False))
         and final_status == "approved"
         and validation_ok
+        and not validated_with_override
+        and not used_override_action
         and not unresolved
         and bool(boq.items)
         and not bool(state.get("requires_human_approval", False))
@@ -410,6 +471,7 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
                     run_vision=bool(state.get("run_vision", True)),
                     skip_llm_audit=bool(state.get("skip_llm_audit", False)),
                     model_name=os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
+                    partition_max_items=int(state.get("partition_max_items", 12)),
                 )
                 store_cached_run(
                     cache_key=cache_key,
@@ -447,7 +509,7 @@ def _route_after_validator(
     if state.get("requires_human_approval", False):
         return "human_approval"
     retry_count = int(state.get("retry_count", 0))
-    max_retries = int(state.get("max_retries", int(os.getenv("MAX_RETRIES", "2"))))
+    max_retries = int(state.get("max_retries", safe_env_int("MAX_RETRIES", 2, min_val=0)))
     if retry_count < max_retries:
         return "boq_estimator_node"
     return "human_approval"
@@ -595,8 +657,11 @@ def run_boq_workflow(
         "catalog_miss_hints": {},
         "overlay_artifacts": {},
         "retry_count": 0,
-        "max_retries": int(os.getenv("MAX_RETRIES", "2")),
+        "max_retries": safe_env_int("MAX_RETRIES", 2, min_val=0),
         "requires_human_approval": False,
+        "override_validation_pending": False,
+        "validated_with_override": False,
+        "bridge_substitutions": [],
         "final_status": "pending",
         "vram_peaks_mb": [],
         "execution_log": [],

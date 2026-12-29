@@ -40,25 +40,27 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import polygonize, unary_union
 from shapely.validation import make_valid
 
-from gpu_guard import build_chat_ollama, flush_cuda_cache, get_vram_snapshot
+from gpu_guard import build_chat_ollama, flush_cuda_cache, get_vram_snapshot, safe_env_float, safe_env_int
 from schemas import ExtractedElement, IntakeRequest, RawCADInventory, ScaleCandidate, ScheduleEntry
 from state_store import list_layer_aliases, match_layer_alias
 
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-DEFAULT_WALL_HEIGHT_M = float(os.getenv("DEFAULT_WALL_HEIGHT_M", "3.0"))
-DEFAULT_SNAP_TOLERANCE_MM = float(os.getenv("SNAP_TOLERANCE_MM", "3.0"))
-DEFAULT_MAX_PDF_PAGES = int(os.getenv("MAX_PDF_PAGES", "10"))
-DEFAULT_OCR_TILE_DPI = int(os.getenv("OCR_TILE_DPI", "250"))
-DEFAULT_PDF_TEXT_CHAR_BUDGET = int(os.getenv("PDF_TEXT_CHAR_BUDGET", "8000"))
-DEFAULT_OLLAMA_INTAKE_TIMEOUT_SEC = float(os.getenv("OLLAMA_INTAKE_TIMEOUT_SEC", "120"))
-OCR_SUBPROCESS_TIMEOUT_SEC = int(os.getenv("OCR_SUBPROCESS_TIMEOUT_SEC", "90"))
-OCR_MAX_IMAGE_DIM = int(os.getenv("OCR_MAX_IMAGE_DIM", "2400"))
-DWG_CONVERT_TIMEOUT_SEC = int(os.getenv("DWG_CONVERT_TIMEOUT_SEC", "30"))
-MAX_BLOCK_RECURSION_DEPTH = int(os.getenv("MAX_BLOCK_RECURSION_DEPTH", "4"))
-MAX_EXPANDED_ENTITIES = int(os.getenv("MAX_EXPANDED_ENTITIES", "5000"))
-MAX_EXTRACTED_ELEMENTS = int(os.getenv("MAX_EXTRACTED_ELEMENTS", "250"))
+DEFAULT_WALL_HEIGHT_M = safe_env_float("DEFAULT_WALL_HEIGHT_M", 3.0, min_val=0.01)
+DEFAULT_SNAP_TOLERANCE_MM = safe_env_float("DEFAULT_SNAP_TOLERANCE_MM", 3.0, min_val=0.0)
+DEFAULT_MAX_PDF_PAGES = safe_env_int("MAX_PDF_PAGES", 10, min_val=1)
+DEFAULT_OCR_TILE_DPI = safe_env_int("OCR_TILE_DPI", 250, min_val=150)
+DEFAULT_PDF_TEXT_CHAR_BUDGET = safe_env_int("PDF_TEXT_CHAR_BUDGET", 8000, min_val=1000)
+DEFAULT_OLLAMA_INTAKE_TIMEOUT_SEC = safe_env_float("OLLAMA_INTAKE_TIMEOUT_SEC", 120.0, min_val=0.05)
+OCR_SUBPROCESS_TIMEOUT_SEC = safe_env_int("OCR_SUBPROCESS_TIMEOUT_SEC", 90, min_val=1)
+OCR_MAX_IMAGE_DIM = safe_env_int("OCR_MAX_IMAGE_DIM", 2400, min_val=256)
+DWG_CONVERT_TIMEOUT_SEC = safe_env_int("DWG_CONVERT_TIMEOUT_SEC", 30, min_val=1)
+MAX_BLOCK_RECURSION_DEPTH = safe_env_int("MAX_BLOCK_RECURSION_DEPTH", 4, min_val=1)
+MAX_EXPANDED_ENTITIES = safe_env_int("MAX_EXPANDED_ENTITIES", 5000, min_val=100)
+MAX_EXTRACTED_ELEMENTS = safe_env_int("MAX_EXTRACTED_ELEMENTS", 250, min_val=1)
+OPENING_MIN_DIM_M = 0.30
+OPENING_MAX_DIM_M = 6.00
 IS1200_MIN_DEDUCTION_M2 = 0.5  # IS 1200: ignore openings < 0.5 m2; deduct >= 0.5 m2 on plaster/paint.
 _OCR_WORKER_PATH = Path(__file__).resolve().parent / "ocr_worker.py"
 _LAST_OCR_WARNINGS: list[str] = []
@@ -123,10 +125,21 @@ def _collapse_double_line_walls(
     *,
     angle_tol_deg: float = 3.0,
     min_sep_m: float = 0.05,
-    max_sep_m: float = 0.50,
+    max_sep_m: float = 0.25,
     min_overlap_m: float = 0.30,
+    warnings_out: list[str] | None = None,
 ) -> tuple[list[tuple[tuple[float, float], tuple[float, float], str, str]], int, float]:
     """Collapse parallel double-line wall pairs into single centerlines, keeping overhangs > 0.05m.
+
+    Feature 010 (H3 / C3 Option A):
+      - Default max_sep_m=0.25 m (distinct parallel walls >= 0.30 m apart never collapse).
+      - Tighter parallelism tolerance (<= 0.05 m offset drift).
+      - Pre-detects ambiguous >=3-track overlapping parallel clusters and skips collapsing them
+        (emitting WALL_COLLAPSE_REVIEW).
+      - Picks nearest valid opposite-face neighbor (not greedy first break).
+      - Strict non-chaining: synthetic merged centerlines (merged=True) never pair again, while
+        unmerged original overhangs (merged=False) remain eligible for disjoint collinear opposite faces.
+      - Emits WALL_COLLAPSE_REVIEW if total saved_fraction > 0.50.
 
     Returns (merged_segments, pair_count, saved_length_m).
     """
@@ -134,6 +147,7 @@ def _collapse_double_line_walls(
         return segments, 0, 0.0
 
     cos_tol = math.cos(math.radians(angle_tol_deg))
+    raw_total_len = sum(math.hypot(p2[0] - p1[0], p2[1] - p1[1]) for p1, p2, _, _ in segments)
     by_subtype: dict[str, list[tuple[tuple[float, float], tuple[float, float], str, str]]] = {}
     for seg in segments:
         by_subtype.setdefault(seg[2], []).append(seg)
@@ -141,20 +155,118 @@ def _collapse_double_line_walls(
     output: list[tuple[tuple[float, float], tuple[float, float], str, str]] = []
     total_pairs = 0
     total_saved = 0.0
+    ambiguous_seg_count = 0
 
-    for subtype, group in by_subtype.items():
-        active: list[tuple[tuple[float, float], tuple[float, float], str, str]] = list(group)
+    def _pair_geom(
+        seg_a: tuple[tuple[float, float], tuple[float, float], str, str],
+        seg_b: tuple[tuple[float, float], tuple[float, float], str, str],
+    ) -> tuple[float, float, float, float, float, float, float, float, float] | None:
+        p1, p2, _, _ = seg_a
+        q1, q2, _, _ = seg_b
+        dx1, dy1 = p2[0] - p1[0], p2[1] - p1[1]
+        len1 = math.hypot(dx1, dy1)
+        dx2, dy2 = q2[0] - q1[0], q2[1] - q1[1]
+        len2 = math.hypot(dx2, dy2)
+        if len1 < 0.05 or len2 < 0.05:
+            return None
+        dot = (dx1 * dx2 + dy1 * dy2) / (len1 * len2)
+        if abs(dot) < cos_tol:
+            return None
+        ux, uy = dx1 / len1, dy1 / len1
+        nx, ny = -uy, ux
+        d_q1 = (q1[0] - p1[0]) * nx + (q1[1] - p1[1]) * ny
+        d_q2 = (q2[0] - p1[0]) * nx + (q2[1] - p1[1]) * ny
+        d_perp = 0.5 * (abs(d_q1) + abs(d_q2))
+        if not (min_sep_m <= d_perp <= max_sep_m):
+            return None
+        if abs(d_q1 - d_q2) > 0.05:
+            return None
+        signed_perp = 0.5 * (d_q1 + d_q2)
+        t_q1 = (q1[0] - p1[0]) * ux + (q1[1] - p1[1]) * uy
+        t_q2 = (q2[0] - p1[0]) * ux + (q2[1] - p1[1]) * uy
+        tb0, tb1 = (t_q1, t_q2) if t_q1 <= t_q2 else (t_q2, t_q1)
+        ov0 = max(0.0, tb0)
+        ov1 = min(len1, tb1)
+        ov_len = ov1 - ov0
+        req_ov = max(min_overlap_m, 0.50 * min(len1, len2))
+        if ov_len < req_ov:
+            return None
+        return (ov0, ov1, signed_perp, len1, tb0, tb1, ov_len, len2, d_perp)
+
+    for _subtype, group in by_subtype.items():
+        # Step A: Detect ambiguous >=3-track overlapping parallel clusters on initial segments.
+        n_grp = len(group)
+        neighbors: dict[int, list[tuple[int, float, float, float]]] = {i: [] for i in range(n_grp)}
+        for i in range(n_grp):
+            for j in range(i + 1, n_grp):
+                info = _pair_geom(group[i], group[j])
+                if info is not None:
+                    ov0, ov1, _, len1_v, _, _, _, _, d_perp = info
+                    neighbors[i].append((j, ov0, ov1, d_perp))
+                    info_rev = _pair_geom(group[j], group[i])
+                    if info_rev is not None:
+                        neighbors[j].append((i, info_rev[0], info_rev[1], d_perp))
+
+        ambiguous_seeds: set[int] = set()
+        for i in range(n_grp):
+            nbs = neighbors[i]
+            if len(nbs) < 2:
+                continue
+            for a_idx in range(len(nbs)):
+                j1, a0, a1, _ = nbs[a_idx]
+                for b_idx in range(a_idx + 1, len(nbs)):
+                    j2, b0, b1, _ = nbs[b_idx]
+                    # Two distinct parallel neighbors overlapping the SAME span on segment i => >=3 tracks.
+                    if min(a1, b1) - max(a0, b0) >= min_overlap_m:
+                        ambiguous_seeds.update({i, j1, j2})
+
+        ambiguous_set: set[int] = set(ambiguous_seeds)
+        if ambiguous_seeds:
+            stack = list(ambiguous_seeds)
+            while stack:
+                cur = stack.pop()
+                for nb_j, _, _, _ in neighbors[cur]:
+                    if nb_j not in ambiguous_set:
+                        # Only pull into ambiguous cluster if it overlaps an already-ambiguous neighbor span.
+                        amb_ov = False
+                        for x_nb, x0, x1, _ in neighbors[cur]:
+                            if x_nb == nb_j:
+                                for y_nb, y0, y1, _ in neighbors[cur]:
+                                    if y_nb != nb_j and y_nb in ambiguous_set:
+                                        if min(x1, y1) - max(x0, y0) >= min_overlap_m:
+                                            amb_ov = True
+                                            break
+                            if amb_ov:
+                                break
+                        if amb_ov:
+                            ambiguous_set.add(nb_j)
+                            stack.append(nb_j)
+
+        if ambiguous_set:
+            ambiguous_seg_count += len(ambiguous_set)
+            for idx in sorted(ambiguous_set):
+                output.append(group[idx])
+
+        # Step B: Strict 1-to-1 nearest-neighbor non-chaining pairing on remaining eligible segments.
+        # Tuple: (p1, p2, sub, layer, is_merged_centerline)
+        active: list[tuple[tuple[float, float], tuple[float, float], str, str, bool]] = [
+            (*group[idx], False) for idx in range(n_grp) if idx not in ambiguous_set
+        ]
         changed = True
         passes = 0
-        while changed and passes < 3:
+        while changed and passes < 6:
             changed = False
             passes += 1
             used: set[int] = set()
-            next_active: list[tuple[tuple[float, float], tuple[float, float], str, str]] = []
+            next_active: list[tuple[tuple[float, float], tuple[float, float], str, str, bool]] = []
             for i in range(len(active)):
                 if i in used:
                     continue
-                p1, p2, sub_i, layer_i = active[i]
+                p1, p2, sub_i, layer_i, merged_i = active[i]
+                if merged_i:
+                    used.add(i)
+                    next_active.append(active[i])
+                    continue
                 dx1, dy1 = p2[0] - p1[0], p2[1] - p1[1]
                 len1 = math.hypot(dx1, dy1)
                 if len1 < 0.05:
@@ -164,76 +276,70 @@ def _collapse_double_line_walls(
                 nx, ny = -uy, ux
 
                 best_j = -1
-                best_info: tuple[float, float, float, float, float, float, float, float] | None = None
+                best_key: tuple[float, float, int] | None = None
+                best_info: tuple[float, float, float, float, float, float, float, float, float] | None = None
                 for j in range(i + 1, len(active)):
-                    if j in used:
+                    if j in used or active[j][4]:
                         continue
-                    q1, q2, _, _ = active[j]
-                    dx2, dy2 = q2[0] - q1[0], q2[1] - q1[1]
-                    len2 = math.hypot(dx2, dy2)
-                    if len2 < 0.05:
+                    info = _pair_geom((p1, p2, sub_i, layer_i), active[j][:4])
+                    if info is None:
                         continue
-                    dot = (dx1 * dx2 + dy1 * dy2) / (len1 * len2)
-                    if abs(dot) < cos_tol:
-                        continue
-                    # Perpendicular offset of q1 and q2 from line A
-                    d_q1 = (q1[0] - p1[0]) * nx + (q1[1] - p1[1]) * ny
-                    d_q2 = (q2[0] - p1[0]) * nx + (q2[1] - p1[1]) * ny
-                    d_perp = 0.5 * (abs(d_q1) + abs(d_q2))
-                    if not (min_sep_m <= d_perp <= max_sep_m):
-                        continue
-                    if abs(d_q1 - d_q2) > 0.10:
-                        continue
-                    signed_perp = 0.5 * (d_q1 + d_q2)
-                    t_q1 = (q1[0] - p1[0]) * ux + (q1[1] - p1[1]) * uy
-                    t_q2 = (q2[0] - p1[0]) * ux + (q2[1] - p1[1]) * uy
-                    tb0, tb1 = (t_q1, t_q2) if t_q1 <= t_q2 else (t_q2, t_q1)
-                    ov0 = max(0.0, tb0)
-                    ov1 = min(len1, tb1)
-                    ov_len = ov1 - ov0
-                    req_ov = max(min_overlap_m, 0.50 * min(len1, len2))
-                    if ov_len < req_ov:
-                        continue
-                    best_j = j
-                    best_info = (ov0, ov1, signed_perp, len1, tb0, tb1, ov_len, len2)
-                    break
+                    d_perp = info[8]
+                    ov_len = info[6]
+                    cand_key = (round(d_perp, 6), -round(ov_len, 6), j)
+                    if best_key is None or cand_key < best_key:
+                        best_key = cand_key
+                        best_j = j
+                        best_info = info
 
                 if best_j >= 0 and best_info is not None:
-                    ov0, ov1, signed_perp, len1_v, tb0, tb1, ov_len, _ = best_info
+                    ov0, ov1, signed_perp, len1_v, tb0, tb1, ov_len, _, _ = best_info
                     used.add(i)
                     used.add(best_j)
                     total_pairs += 1
                     total_saved += ov_len
                     changed = True
 
-                    # Centerline for overlapped span
+                    # Synthetic merged centerline: merged=True so it CANNOT chain in subsequent passes.
                     mid_off = 0.5 * signed_perp
                     cx0 = p1[0] + ux * ov0 + nx * mid_off
                     cy0 = p1[1] + uy * ov0 + ny * mid_off
                     cx1 = p1[0] + ux * ov1 + nx * mid_off
                     cy1 = p1[1] + uy * ov1 + ny * mid_off
-                    next_active.append(((cx0, cy0), (cx1, cy1), sub_i, layer_i))
+                    next_active.append(((cx0, cy0), (cx1, cy1), sub_i, layer_i, True))
 
-                    # Overhangs from A
+                    # Unmerged original overhangs (> 0.05 m) remain merged=False for disjoint opposite faces.
                     if ov0 > 0.05:
-                        next_active.append((p1, (p1[0] + ux * ov0, p1[1] + uy * ov0), sub_i, layer_i))
+                        next_active.append((p1, (p1[0] + ux * ov0, p1[1] + uy * ov0), sub_i, layer_i, False))
                     if len1_v - ov1 > 0.05:
-                        next_active.append(((p1[0] + ux * ov1, p1[1] + uy * ov1), p2, sub_i, layer_i))
+                        next_active.append(((p1[0] + ux * ov1, p1[1] + uy * ov1), p2, sub_i, layer_i, False))
 
-                    # Overhangs from B
                     q_start = (p1[0] + ux * tb0 + nx * signed_perp, p1[1] + uy * tb0 + ny * signed_perp)
                     q_ov0 = (p1[0] + ux * ov0 + nx * signed_perp, p1[1] + uy * ov0 + ny * signed_perp)
                     q_ov1 = (p1[0] + ux * ov1 + nx * signed_perp, p1[1] + uy * ov1 + ny * signed_perp)
                     q_end = (p1[0] + ux * tb1 + nx * signed_perp, p1[1] + uy * tb1 + ny * signed_perp)
                     if ov0 - tb0 > 0.05:
-                        next_active.append((q_start, q_ov0, sub_i, active[best_j][3]))
+                        next_active.append((q_start, q_ov0, sub_i, active[best_j][3], False))
                     if tb1 - ov1 > 0.05:
-                        next_active.append((q_ov1, q_end, sub_i, active[best_j][3]))
+                        next_active.append((q_ov1, q_end, sub_i, active[best_j][3], False))
                 else:
                     used.add(i)
                     next_active.append(active[i])
             active = next_active
-        output.extend(active)
+        output.extend(seg[:4] for seg in active)
+
+    if warnings_out is not None:
+        if ambiguous_seg_count > 0:
+            warnings_out.append(
+                f"WALL_COLLAPSE_REVIEW: skipped {ambiguous_seg_count} segment(s) in ambiguous "
+                ">=3-line parallel wall cluster(s) to prevent false collapse."
+            )
+        saved_fraction = total_saved / max(raw_total_len, 1e-9)
+        if saved_fraction > 0.50:
+            warnings_out.append(
+                f"WALL_COLLAPSE_REVIEW: double-line wall collapse reduced total wall length by "
+                f"{saved_fraction * 100:.1f}% (>50%); verify wall quantities manually."
+            )
 
     return output, total_pairs, round(total_saved, 4)
 
@@ -666,16 +772,26 @@ def _closest_unit_name(ratio: float) -> tuple[str, float]:
     return "m", ratio
 
 
-def _parse_dim_text_to_meters(text: str, default_unit_ratio: float) -> float | None:
+def _parse_dim_text_to_meters(
+    text: str,
+    default_unit_ratio: float,
+    *,
+    header_units_known: bool = True,
+) -> float | None:
     if not text:
         return None
-    cleaned = text.strip()
-    if not cleaned or cleaned == "<>":
+    raw_cleaned = text.strip()
+    if not raw_cleaned or raw_cleaned == "<>":
         return None
-    # Strip DXF formatting codes like \A1;, {\H0.8x;...}, %%c/%%d/%%p
-    cleaned = re.sub(r"\\[A-Za-z0-9.]+;", "", cleaned)
+    # Feature 010 (#7): Reject radial, diameter, and angular DIMENSION text BEFORE stripping %%c/%%d.
+    if re.search(r"(?:%%[cd]|[Ø∅Φ°]|\b(?:DIA|DEG)\b|^\s*R\s*\d)", raw_cleaned, flags=re.IGNORECASE):
+        return None
+    # Strip DXF formatting codes like \A1;, {\H0.8x;...}, %%p
+    cleaned = re.sub(r"\\[A-Za-z0-9.]+;", "", raw_cleaned)
     cleaned = cleaned.replace("{", "").replace("}", "")
-    cleaned = re.sub(r"%%[cdp]", "", cleaned, flags=re.IGNORECASE).strip()
+    if re.search(r"(?:%%[cd]|[Ø∅Φ°]|\b(?:DIA|DEG)\b|^\s*R\s*\d)", cleaned, flags=re.IGNORECASE):
+        return None
+    cleaned = re.sub(r"%%p", "", cleaned, flags=re.IGNORECASE).strip()
     if not cleaned or cleaned == "<>":
         return None
     # Locked C2: skip all parametric constraint expressions containing '='.
@@ -712,9 +828,10 @@ def _parse_dim_text_to_meters(text: str, default_unit_ratio: float) -> float | N
     unit_map = {"mm": 0.001, "cm": 0.01, "m": 1.0, "ft": 0.3048, "'": 0.3048, "in": 0.0254, '"': 0.0254}
     if unit_tok in unit_map:
         return val * unit_map[unit_tok]
-    # Unlabeled integer >= 500 on CAD dimension line strongly implies millimeters.
-    if val >= 500 and default_unit_ratio == 1.0:
-        return val * 0.001
+    # Feature 010 (#7): Do NOT silently 1000x rescale unlabeled numbers on metre drawings,
+    # and ignore unlabeled numbers when header units are unknown.
+    if not header_units_known:
+        return None
     return val * default_unit_ratio
 
 
@@ -750,6 +867,10 @@ def _verify_dxf_scale(
     dim_ratios: list[float] = []
     for ent in msp.query("DIMENSION"):
         try:
+            # Feature 010 (#7): Only consider linear (0) and aligned (1) DIMENSION entities.
+            dim_kind = int(getattr(ent.dxf, "dimtype", 0) or 0) & 7
+            if dim_kind not in {0, 1}:
+                continue
             dim_layer_u = str(ent.dxf.layer).upper()
             # Locked C2: skip AutoCAD parametric constraint dimensions layer.
             if "ADSK_CONSTRAINTS" in dim_layer_u:
@@ -770,7 +891,9 @@ def _verify_dxf_scale(
             geom_span = raw_span * dimlfac
             if geom_span <= 1e-6:
                 continue
-            meters_val = _parse_dim_text_to_meters(dtext, header_scale)
+            meters_val = _parse_dim_text_to_meters(
+                dtext, header_scale, header_units_known=(header_units != "unknown")
+            )
             if meters_val is None or meters_val <= 0:
                 continue
             ratio = meters_val / geom_span
@@ -797,11 +920,13 @@ def _verify_dxf_scale(
         if header_units == "unknown" or (
             header_scale > 0 and abs(r0 - header_scale) / max(header_scale, 1e-9) > 0.10
         ):
-            u_name, u_val = _closest_unit_name(r0)
+            # Feature 010 (#7): Require >= 2 agreeing linear DIMENSIONs to verify unknown units or override $INSUNITS.
             warnings.append(
-                f"SCALE_AUTO_NORMALIZED: Single DIMENSION implies {u_name} (ratio={u_val}); overrode $INSUNITS={header_units}."
+                f"SCALE_PROVISIONAL_SINGLE_DIM: single linear DIMENSION (ratio={r0:.6f}) cannot "
+                f"verify/override $INSUNITS={header_units} without >= 2 agreeing linear dimensions; "
+                "escalating to SCALE_UNKNOWN_REVIEW."
             )
-            return u_name, u_val, True, "dxf_dimension", candidates, warnings
+            return "unknown", header_scale, False, "provisional_single_dim", candidates, warnings
         return header_units, header_scale, True, "header", candidates, warnings
 
     if len(dim_ratios) == 2:
@@ -888,10 +1013,15 @@ def _dim_to_meters(raw_val: str | float, scale_hint: float) -> float | None:
         }
         if unit_tok in unit_map:
             return round(val * unit_map[unit_tok], 6)
-        # Heuristic ONLY when no explicit unit suffix was supplied: door/window dims > 20 are mm.
-        if val > 20 and scale_hint == 1.0:
-            return val * 0.001
-        return val * scale_hint
+        # Feature 010 (H7): Monotonic unit-aware heuristic (no cliff at 20 -> 20.0m vs 21 -> 0.021m).
+        scaled = val * scale_hint
+        if OPENING_MIN_DIM_M <= scaled <= OPENING_MAX_DIM_M:
+            return round(scaled, 6)
+        if 300.0 <= val <= 6000.0:
+            return round(val * 0.001, 6)
+        if 30.0 <= val < 300.0:
+            return round(val * 0.01, 6)
+        return None
     except (TypeError, ValueError):
         return None
 
@@ -1139,6 +1269,97 @@ def _parse_dxf_cpu(
     expanded_block_count = 0
     expanded_entities_count = 0
     budget_capped = False
+    dropped_wall_entities: dict[str, int] = {}
+    dropped_wall_layers: set[str] = set()
+
+    def _process_polyline_geometry(
+        pts: list[tuple[float, float]],
+        bulges: list[float],
+        is_closed: bool,
+        layer: str,
+        layer_u: str,
+        alias_hit: dict[str, Any] | None,
+    ) -> None:
+        if is_closed and len(pts) >= 3:
+            if alias_hit is not None:
+                acat = alias_hit["category"]
+                asub = alias_hit["subtype"]
+                prov = f"alias:{alias_hit['layer_pattern']}"
+                wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> {acat}/{asub} (pattern='{alias_hit['layer_pattern']}')"
+                if wmsg not in seen_alias_warnings:
+                    seen_alias_warnings.add(wmsg)
+                    alias_notes.append(wmsg)
+                if acat == "ceiling":
+                    c_info = ceiling_by_subtype.setdefault(asub, {"area": 0.0, "layer": layer, "provs": []})
+                    c_info["area"] += _polygon_area(pts)
+                    if prov not in c_info["provs"]:
+                        c_info["provs"].append(prov)
+                    if prov not in ceiling_alias_provenance:
+                        ceiling_alias_provenance.append(prov)
+                elif acat in {"room", "flooring"}:
+                    explicit_rooms.append((layer, pts, acat, asub, prov))
+                    if prov not in room_alias_provenance:
+                        room_alias_provenance.append(prov)
+                elif acat == "wall":
+                    wall_alias_provenance[asub] = prov
+                    center = _extract_closed_wall_prism_centerline(pts)
+                    if center is not None:
+                        raw_wall_segments.append((center[0], center[1], asub, layer))
+                    else:
+                        for i in range(len(pts)):
+                            p_a, p_b = pts[i], pts[(i + 1) % len(pts)]
+                            if abs(bulges[i]) > 1e-6:
+                                blen = _bulge_arc_length(p_a, p_b, bulges[i])
+                                prev_l, prev_lyr = curved_wall_len_by_subtype.get(asub, (0.0, layer))
+                                curved_wall_len_by_subtype[asub] = (prev_l + blen, prev_lyr)
+                            else:
+                                raw_wall_segments.append((p_a, p_b, asub, layer))
+            elif _is_ceil_layer(layer_u):
+                c_info = ceiling_by_subtype.setdefault(
+                    "acoustic_grid_ceiling", {"area": 0.0, "layer": "A-CEILING", "provs": []}
+                )
+                c_info["area"] += _polygon_area(pts)
+            elif _is_room_layer(layer_u):
+                explicit_rooms.append((layer, pts, "room", "vitrified_tile_flooring", ""))
+            elif _is_wall_layer(layer_u):
+                subtype = _wall_subtype_for_layer(layer_u)
+                center = _extract_closed_wall_prism_centerline(pts)
+                if center is not None:
+                    raw_wall_segments.append((center[0], center[1], subtype, layer))
+                else:
+                    for i in range(len(pts)):
+                        p_a, p_b = pts[i], pts[(i + 1) % len(pts)]
+                        if abs(bulges[i]) > 1e-6:
+                            blen = _bulge_arc_length(p_a, p_b, bulges[i])
+                            prev_l, prev_lyr = curved_wall_len_by_subtype.get(subtype, (0.0, layer))
+                            curved_wall_len_by_subtype[subtype] = (prev_l + blen, prev_lyr)
+                        else:
+                            raw_wall_segments.append((p_a, p_b, subtype, layer))
+            elif _is_glazing_layer(layer_u):
+                cx = sum(p[0] for p in pts) / len(pts)
+                cy = sum(p[1] for p in pts) / len(pts)
+                glazing_points.append((cx, cy, layer))
+        elif (
+            (alias_hit is not None and alias_hit["category"] == "wall")
+            or (alias_hit is None and _is_wall_layer(layer_u))
+        ) and len(pts) >= 2:
+            if alias_hit is not None:
+                subtype = alias_hit["subtype"]
+                wall_alias_provenance[subtype] = f"alias:{alias_hit['layer_pattern']}"
+                wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> wall/{subtype} (pattern='{alias_hit['layer_pattern']}')"
+                if wmsg not in seen_alias_warnings:
+                    seen_alias_warnings.add(wmsg)
+                    alias_notes.append(wmsg)
+            else:
+                subtype = _wall_subtype_for_layer(layer_u)
+            for i in range(len(pts) - 1):
+                p_a, p_b = pts[i], pts[i + 1]
+                if abs(bulges[i]) > 1e-6:
+                    blen = _bulge_arc_length(p_a, p_b, bulges[i])
+                    prev_l, prev_lyr = curved_wall_len_by_subtype.get(subtype, (0.0, layer))
+                    curved_wall_len_by_subtype[subtype] = (prev_l + blen, prev_lyr)
+                else:
+                    raw_wall_segments.append((p_a, p_b, subtype, layer))
 
     def _wall_subtype_for_layer(layer_u: str) -> str:
         return (
@@ -1256,86 +1477,27 @@ def _parse_dxf_cpu(
             raw_xyb = list(ent.get_points("xyb"))
             pts = [(float(p[0]) * scale, float(p[1]) * scale) for p in raw_xyb]
             bulges = [float(p[2]) for p in raw_xyb]
-            if ent.closed and len(pts) >= 3:
-                if alias_hit is not None:
-                    acat = alias_hit["category"]
-                    asub = alias_hit["subtype"]
-                    prov = f"alias:{alias_hit['layer_pattern']}"
-                    wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> {acat}/{asub} (pattern='{alias_hit['layer_pattern']}')"
-                    if wmsg not in seen_alias_warnings:
-                        seen_alias_warnings.add(wmsg)
-                        alias_notes.append(wmsg)
-                    if acat == "ceiling":
-                        c_info = ceiling_by_subtype.setdefault(asub, {"area": 0.0, "layer": layer, "provs": []})
-                        c_info["area"] += _polygon_area(pts)
-                        if prov not in c_info["provs"]:
-                            c_info["provs"].append(prov)
-                        if prov not in ceiling_alias_provenance:
-                            ceiling_alias_provenance.append(prov)
-                    elif acat in {"room", "flooring"}:
-                        explicit_rooms.append((layer, pts, acat, asub, prov))
-                        if prov not in room_alias_provenance:
-                            room_alias_provenance.append(prov)
-                    elif acat == "wall":
-                        wall_alias_provenance[asub] = prov
-                        center = _extract_closed_wall_prism_centerline(pts)
-                        if center is not None:
-                            raw_wall_segments.append((center[0], center[1], asub, layer))
-                        else:
-                            for i in range(len(pts)):
-                                p_a, p_b = pts[i], pts[(i + 1) % len(pts)]
-                                if abs(bulges[i]) > 1e-6:
-                                    blen = _bulge_arc_length(p_a, p_b, bulges[i])
-                                    prev_l, prev_lyr = curved_wall_len_by_subtype.get(asub, (0.0, layer))
-                                    curved_wall_len_by_subtype[asub] = (prev_l + blen, prev_lyr)
-                                else:
-                                    raw_wall_segments.append((p_a, p_b, asub, layer))
-                elif _is_ceil_layer(layer_u):
-                    c_info = ceiling_by_subtype.setdefault(
-                        "acoustic_grid_ceiling", {"area": 0.0, "layer": "A-CEILING", "provs": []}
-                    )
-                    c_info["area"] += _polygon_area(pts)
-                elif _is_room_layer(layer_u):
-                    explicit_rooms.append((layer, pts, "room", "vitrified_tile_flooring", ""))
-                elif _is_wall_layer(layer_u):
-                    subtype = _wall_subtype_for_layer(layer_u)
-                    center = _extract_closed_wall_prism_centerline(pts)
-                    if center is not None:
-                        raw_wall_segments.append((center[0], center[1], subtype, layer))
-                    else:
-                        for i in range(len(pts)):
-                            p_a, p_b = pts[i], pts[(i + 1) % len(pts)]
-                            if abs(bulges[i]) > 1e-6:
-                                blen = _bulge_arc_length(p_a, p_b, bulges[i])
-                                prev_l, prev_lyr = curved_wall_len_by_subtype.get(subtype, (0.0, layer))
-                                curved_wall_len_by_subtype[subtype] = (prev_l + blen, prev_lyr)
-                            else:
-                                raw_wall_segments.append((p_a, p_b, subtype, layer))
-                elif _is_glazing_layer(layer_u):
-                    cx = sum(p[0] for p in pts) / len(pts)
-                    cy = sum(p[1] for p in pts) / len(pts)
-                    glazing_points.append((cx, cy, layer))
-            elif (
-                (alias_hit is not None and alias_hit["category"] == "wall")
-                or (alias_hit is None and _is_wall_layer(layer_u))
-            ) and len(pts) >= 2:
-                if alias_hit is not None:
-                    subtype = alias_hit["subtype"]
-                    wall_alias_provenance[subtype] = f"alias:{alias_hit['layer_pattern']}"
-                    wmsg = f"FIRM_ALIAS_APPLIED: layer '{layer}' -> wall/{subtype} (pattern='{alias_hit['layer_pattern']}')"
-                    if wmsg not in seen_alias_warnings:
-                        seen_alias_warnings.add(wmsg)
-                        alias_notes.append(wmsg)
-                else:
-                    subtype = _wall_subtype_for_layer(layer_u)
-                for i in range(len(pts) - 1):
-                    p_a, p_b = pts[i], pts[i + 1]
-                    if abs(bulges[i]) > 1e-6:
-                        blen = _bulge_arc_length(p_a, p_b, bulges[i])
-                        prev_l, prev_lyr = curved_wall_len_by_subtype.get(subtype, (0.0, layer))
-                        curved_wall_len_by_subtype[subtype] = (prev_l + blen, prev_lyr)
-                    else:
-                        raw_wall_segments.append((p_a, p_b, subtype, layer))
+            _process_polyline_geometry(pts, bulges, bool(ent.closed), layer, layer_u, alias_hit)
+
+        elif etype == "POLYLINE":
+            # Feature 010 (H4): Extract legacy old-style DXF POLYLINE entities alongside LWPOLYLINE.
+            try:
+                verts = list(ent.vertices)
+                pts = [(float(v.dxf.location.x) * scale, float(v.dxf.location.y) * scale) for v in verts]
+                bulges = [float(getattr(v.dxf, "bulge", 0.0) or 0.0) for v in verts]
+                _process_polyline_geometry(pts, bulges, bool(getattr(ent, "is_closed", False)), layer, layer_u, alias_hit)
+            except Exception as exc:
+                _add_hardening_warning(
+                    f"POLYLINE_PARSE_FAILED: layer='{layer}' skipped ({type(exc).__name__}: {exc})."
+                )
+
+        elif etype in {"CIRCLE", "ELLIPSE"}:
+            # Feature 010 (H4): Explicitly count unsupported curved entities dropped on wall layers.
+            if (alias_hit is not None and alias_hit["category"] == "wall") or (
+                alias_hit is None and _is_wall_layer(layer_u)
+            ):
+                dropped_wall_entities[etype] = dropped_wall_entities.get(etype, 0) + 1
+                dropped_wall_layers.add(layer)
 
         elif etype == "HATCH":
             is_room_hatch = (
@@ -1416,8 +1578,24 @@ def _parse_dxf_cpu(
             if spec_val:
                 sub = spec_val.lower().replace(" ", "_")
 
-            width_m = _dim_to_meters(attrs["WIDTH"], 1.0) if "WIDTH" in attrs else None
-            height_m = _dim_to_meters(attrs["HEIGHT"], 1.0) if "HEIGHT" in attrs else None
+            # Feature 010 (H7): Pass drawing scale (not hardcoded 1.0) and enforce [0.3, 6.0] m opening bounds.
+            width_m = _dim_to_meters(attrs["WIDTH"], scale) if "WIDTH" in attrs else None
+            height_m = _dim_to_meters(attrs["HEIGHT"], scale) if "HEIGHT" in attrs else None
+            if cat in {"door", "window"}:
+                if "WIDTH" in attrs and (width_m is None or not (OPENING_MIN_DIM_M <= width_m <= OPENING_MAX_DIM_M)):
+                    _add_hardening_warning(
+                        f"OPENING_DIM_OUT_OF_BOUNDS: block='{bname}' WIDTH={attrs['WIDTH']!r} "
+                        f"resolved to {width_m}m (expected {OPENING_MIN_DIM_M}-{OPENING_MAX_DIM_M}m); "
+                        "falling back to default opening width."
+                    )
+                    width_m = None
+                if "HEIGHT" in attrs and (height_m is None or not (OPENING_MIN_DIM_M <= height_m <= OPENING_MAX_DIM_M)):
+                    _add_hardening_warning(
+                        f"OPENING_DIM_OUT_OF_BOUNDS: block='{bname}' HEIGHT={attrs['HEIGHT']!r} "
+                        f"resolved to {height_m}m (expected {OPENING_MIN_DIM_M}-{OPENING_MAX_DIM_M}m); "
+                        "falling back to default opening height."
+                    )
+                    height_m = None
 
             # Enrich from DXF TABLE schedule if TAG references a row.
             if sched_tag and sched_tag in schedule_by_tag:
@@ -1446,6 +1624,18 @@ def _parse_dxf_cpu(
                     if "HEIGHT" not in attrs:
                         base_h = height_m if height_m is not None else dh
                         height_m = round(base_h * yscale, 4)
+                if width_m is not None and not (OPENING_MIN_DIM_M <= width_m <= OPENING_MAX_DIM_M):
+                    _add_hardening_warning(
+                        f"OPENING_DIM_OUT_OF_BOUNDS: block='{bname}' scaled width={width_m}m "
+                        f"(expected {OPENING_MIN_DIM_M}-{OPENING_MAX_DIM_M}m); falling back to default."
+                    )
+                    width_m = None
+                if height_m is not None and not (OPENING_MIN_DIM_M <= height_m <= OPENING_MAX_DIM_M):
+                    _add_hardening_warning(
+                        f"OPENING_DIM_OUT_OF_BOUNDS: block='{bname}' scaled height={height_m}m "
+                        f"(expected {OPENING_MIN_DIM_M}-{OPENING_MAX_DIM_M}m); falling back to default."
+                    )
+                    height_m = None
             else:
                 if width_m is not None and abs(xscale - 1.0) > 1e-6 and "WIDTH" not in attrs:
                     width_m = round(width_m * xscale, 4)
@@ -1484,6 +1674,13 @@ def _parse_dxf_cpu(
         _add_hardening_warning(
             f"NESTED_BLOCKS_EXPANDED: recursively expanded {expanded_block_count} composite INSERT(s)."
         )
+    if dropped_wall_entities:
+        counts_str = ", ".join(f"{k}={v}" for k, v in sorted(dropped_wall_entities.items()))
+        _add_hardening_warning(
+            f"UNSUPPORTED_WALL_ENTITIES_DROPPED: dropped {sum(dropped_wall_entities.values())} unsupported "
+            f"wall-layer entity(ies) ({counts_str}) on layer(s) {sorted(dropped_wall_layers)}; "
+            "verify curved/circular walls manually."
+        )
 
     # Feature 002/009: CPU shapely snapping, hole subtraction, overlap unary_union & alias subtype preservation.
     snap_tol_m = max(0.0, float(snap_tolerance_mm)) * 0.001
@@ -1500,12 +1697,17 @@ def _parse_dxf_cpu(
             ]
     room_areas: list[tuple[str, float]] = [(lyr, area) for _, _, lyr, area, _ in room_groups]
 
-    # Feature 008: Collapse parallel double-line wall pairs (after polygonization so closed shells stay intact).
-    snapped_walls, merged_pairs, saved_wall_m = _collapse_double_line_walls(snapped_walls)
+    # Feature 008/010 (H3): Collapse parallel double-line wall pairs (after polygonization so closed shells stay intact).
+    collapse_warnings: list[str] = []
+    snapped_walls, merged_pairs, saved_wall_m = _collapse_double_line_walls(
+        snapped_walls, warnings_out=collapse_warnings
+    )
     if merged_pairs > 0:
         _add_hardening_warning(
             f"DOUBLE_LINE_WALLS_MERGED: collapsed {merged_pairs} parallel wall pair(s) (saved {saved_wall_m:.2f} m)."
         )
+    for cw in collapse_warnings:
+        _add_hardening_warning(cw)
 
     # Feature 006: HATCH room area fallback strictly when closed LWPOLYLINE/snapped room polygons
     # are absent for that zone/layer (zero double-counting on case_01..case_03).
@@ -1811,7 +2013,7 @@ def _parse_dxf_cpu(
 
 
 def _detect_pdf_units_strict(text: str) -> str:
-    """Detect explicit PDF/OCR metric/mm unit declarations without matching bare 'M2' substrings."""
+    """Detect explicit PDF/OCR linear metric/mm unit declarations (never area labels like '45 m2')."""
     if not text:
         return "unknown"
     text_u = text.upper()
@@ -1827,7 +2029,7 @@ def _detect_pdf_units_strict(text: str) -> str:
         r"\b(?:UNITS?\s*[:=]?\s*(?:M|MET(?:ER|RE)S?)|DIMENSIONS?\s+IN\s+MET(?:ER|RE)S?)\b",
         text,
         flags=re.IGNORECASE,
-    ) or re.search(r"\b\d+(?:\.\d+)?\s*(?:m2|m²|sq\.?\s*m)\b", text, flags=re.IGNORECASE):
+    ):
         return "m"
     return "unknown"
 
@@ -1985,6 +2187,7 @@ def _parse_pdf_cpu(
         "schedule_entries": [],
         "cpu_elements": [],
         "pdf_text": budgeted_text,
+        "pdf_text_char_budget": budget,
         "dxf_texts": [],
         "drawings_count": drawings_count,
         "rendered_images": rendered_images,
@@ -2544,6 +2747,7 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
             schedule_entries=schedules,
         )
 
+    pdf_budget = max(1000, int(payload.get("pdf_text_char_budget", DEFAULT_PDF_TEXT_CHAR_BUDGET)))
     compact_payload = {
         "file_path": payload["file_path"],
         "drawing_type": payload["drawing_type"],
@@ -2551,18 +2755,14 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
         "scale_factor_to_m": payload["scale_factor_to_m"],
         "cpu_elements": raw_cpu_els,
         "dxf_texts": payload.get("dxf_texts", [])[:15],
-        "pdf_text": payload.get("pdf_text", "")[:4000],
+        "pdf_text": payload.get("pdf_text", "")[:pdf_budget],
         "ocr_notes": payload.get("ocr_notes", [])[:25],
         "warnings": payload.get("warnings", []),
     }
 
-    raw_timeout = os.getenv("OLLAMA_INTAKE_TIMEOUT_SEC", str(DEFAULT_OLLAMA_INTAKE_TIMEOUT_SEC))
-    try:
-        intake_timeout_sec = float(raw_timeout)
-        if intake_timeout_sec <= 0:
-            raise ValueError("must be > 0")
-    except ValueError:
-        intake_timeout_sec = 120.0
+    intake_timeout_sec = safe_env_float(
+        "OLLAMA_INTAKE_TIMEOUT_SEC", DEFAULT_OLLAMA_INTAKE_TIMEOUT_SEC, min_val=0.05
+    )
 
     inv: RawCADInventory | None = None
     llm: Any = None
@@ -2640,17 +2840,18 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
             schedule_entries=schedules,
         )
     else:
+        # Feature 010 (#3): Unconditionally lock deterministic units/scale metadata so the LLM
+        # cannot relabel units_detected or upgrade scale_verified from False to True.
         inv.file_path = payload["file_path"]
         inv.drawing_type = payload["drawing_type"]
+        inv.units_detected = payload["units_detected"]
         inv.scale_factor_to_m = payload["scale_factor_to_m"]
         inv.scale_verified = bool(payload.get("scale_verified", False))
         inv.scale_source = str(payload.get("scale_source", "header"))
         inv.candidate_scale_ratios = candidates
         inv.schedule_entries = schedules
-        if payload["units_detected"] == "unknown":
-            inv.units_detected = "unknown"
-            if not payload.get("cpu_elements"):
-                inv.elements = []
+        if payload["units_detected"] == "unknown" and not payload.get("cpu_elements"):
+            inv.elements = []
         if payload.get("cpu_elements"):
             inv.elements = [ExtractedElement.model_validate(el) for el in payload["cpu_elements"]]
         elif not inv.elements:
@@ -2668,6 +2869,16 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
                 inv.warnings.append(w)
         if not inv.ocr_notes and payload.get("ocr_notes"):
             inv.ocr_notes = payload["ocr_notes"][:30]
+
+    # Feature 010 (H8): Explicitly flag empty PDFs with known units for NO_ELEMENTS_REVIEW.
+    if (
+        inv.drawing_type in {"pdf_vector", "pdf_raster"}
+        and not inv.elements
+        and inv.units_detected != "unknown"
+    ):
+        msg = "NO_ARCHITECTURAL_ELEMENTS: PDF contains zero billable architectural elements; human review required."
+        if msg not in inv.warnings:
+            inv.warnings.append(msg)
 
     return inv
 

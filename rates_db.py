@@ -1583,14 +1583,16 @@ def prefetch_shortlist(
             if code in seen_codes:
                 continue
             seen_codes.add(code)
-            merged.append(
-                {
-                    "rate_code": code,
-                    "subtype": row["subtype"],
-                    "unit": row["unit"],
-                    "category": row["category"],
-                }
-            )
+            entry = {
+                "rate_code": code,
+                "subtype": row["subtype"],
+                "unit": row["unit"],
+                "category": row["category"],
+            }
+            if row.get("ambiguous"):
+                entry["ambiguous"] = True
+                entry["ambiguity_warning"] = row.get("ambiguity_warning", "")
+            merged.append(entry)
             if len(merged) >= limit:
                 break
         shortlist[el_id] = merged

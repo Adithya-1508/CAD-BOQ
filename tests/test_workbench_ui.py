@@ -331,7 +331,7 @@ def test_full_ui_hitl_lifecycle_upload_to_xlsx(tmp_path: Path, monkeypatch: pyte
                 assert resumed.status_code == 200, resumed.text
                 done = resumed.json()
                 assert done["status"] == "completed"
-                assert done["final_status"] == "approved"
+                assert done["final_status"] == "approved_with_override"
                 final_job_id = done["job_id"]
                 # In-place job lifecycle transition: same job_id, zero duplicate stale INTERRUPTED cards.
                 assert final_job_id == job_id

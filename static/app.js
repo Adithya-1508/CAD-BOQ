@@ -13,6 +13,62 @@ function formatInr(val) {
   return inrFmt.format(Number(val));
 }
 
+const API_KEY_STORAGE = "boq_api_key";
+let apiKeyPromptPromise = null;
+
+function getStoredApiKey() {
+  try {
+    return window.sessionStorage.getItem(API_KEY_STORAGE) || "";
+  } catch (_err) {
+    return "";
+  }
+}
+
+function setStoredApiKey(key) {
+  try {
+    if (key) {
+      window.sessionStorage.setItem(API_KEY_STORAGE, key);
+    } else {
+      window.sessionStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch (_err) {
+    // Ignore storage unavailability
+  }
+}
+
+function promptForApiKey() {
+  if (!apiKeyPromptPromise) {
+    apiKeyPromptPromise = Promise.resolve().then(() => {
+      const entered = window.prompt("Server requires BOQ_API_KEY. Enter API key for this session:");
+      const trimmed = entered ? entered.trim() : "";
+      if (trimmed) setStoredApiKey(trimmed);
+      return trimmed;
+    }).finally(() => {
+      apiKeyPromptPromise = null;
+    });
+  }
+  return apiKeyPromptPromise;
+}
+
+async function apiFetch(url, options = {}, _retried = false) {
+  const key = getStoredApiKey();
+  const headers = new Headers(options.headers || {});
+  if (key && !headers.has("X-API-Key")) {
+    headers.set("X-API-Key", key);
+  }
+  const resp = await fetch(url, { ...options, headers });
+  if (resp.status === 401) {
+    if (_retried) {
+      setStoredApiKey("");
+      return resp;
+    }
+    const nextKey = await promptForApiKey();
+    if (!nextKey) return resp;
+    return apiFetch(url, options, true);
+  }
+  return resp;
+}
+
 function makeEl(tag, className, text) {
   const el = document.createElement(tag);
   if (className) el.className = className;
@@ -83,6 +139,7 @@ const svgViewer = new SvgOverlayViewer({
   chipsEl: document.getElementById("tradeChips"),
   zoomReadoutEl: document.getElementById("zoomReadout"),
   onSelectItem: (itemNo) => highlightBoqRow(itemNo, true),
+  fetcher: apiFetch,
 });
 
 const hitlDrawer = new HitlDrawer({
@@ -90,6 +147,7 @@ const hitlDrawer = new HitlDrawer({
   backdropEl: document.getElementById("hitlBackdrop"),
   subEl: document.getElementById("hitlDrawerSub"),
   bodyEl: document.getElementById("hitlDrawerBody"),
+  fetcher: apiFetch,
   onResumed: async (jobData) => {
     await refreshHealth();
     await refreshJobs();
@@ -111,6 +169,7 @@ const aliasModal = new AliasModal({
   bodyEl: document.getElementById("aliasModalBody"),
   getClientId: () => clientIdInput.value,
   onChanged: () => refreshHealth(),
+  fetcher: apiFetch,
 });
 
 // Controls
@@ -178,7 +237,7 @@ uploadForm.addEventListener("submit", async (e) => {
 
   btnSubmitJob.disabled = true;
   try {
-    const resp = await fetch("/generate-boq/upload", { method: "POST", body: fd });
+    const resp = await apiFetch("/generate-boq/upload", { method: "POST", body: fd });
     const data = await resp.json();
     if (!resp.ok) {
       const parts = [data.detail || `Upload failed (HTTP ${resp.status})`];
@@ -206,7 +265,7 @@ uploadForm.addEventListener("submit", async (e) => {
 // Rate Books
 async function loadRateBooks() {
   try {
-    const resp = await fetch("/rate-books");
+    const resp = await apiFetch("/rate-books");
     if (!resp.ok) return;
     const data = await resp.json();
     state.rateBooks = data.rate_books || [];
@@ -237,7 +296,7 @@ rateBookSelect.addEventListener("change", updateRateBookMeta);
 // Health
 async function refreshHealth() {
   try {
-    const resp = await fetch("/health");
+    const resp = await apiFetch("/health");
     if (!resp.ok) return;
     const h = await resp.json();
     chipModel.textContent = `model: ${h.ollama_model || "—"}`;
@@ -253,7 +312,7 @@ async function refreshHealth() {
 // Jobs List & Polling
 async function refreshJobs() {
   try {
-    const resp = await fetch("/jobs?limit=25");
+    const resp = await apiFetch("/jobs?limit=25");
     if (!resp.ok) return;
     const data = await resp.json();
     state.jobs = data.jobs || [];
@@ -330,7 +389,7 @@ async function selectJob(jobId, autoOpenDrawer = true) {
   state.selectedJobId = jobId;
   renderJobsList();
   try {
-    const resp = await fetch(`/jobs/${encodeURIComponent(jobId)}`);
+    const resp = await apiFetch(`/jobs/${encodeURIComponent(jobId)}`);
     if (!resp.ok) return;
     const job = await resp.json();
     state.selectedJob = job;
@@ -391,6 +450,28 @@ function updateDownloads(job) {
       el.classList.add("disabled");
     }
   }
+}
+
+for (const [kind, el] of Object.entries(dlLinks)) {
+  el.addEventListener("click", async (ev) => {
+    if (!getStoredApiKey() || el.classList.contains("disabled") || !el.href) return;
+    ev.preventDefault();
+    try {
+      const resp = await apiFetch(el.href);
+      if (!resp.ok) return;
+      const blob = await resp.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const tmp = document.createElement("a");
+      tmp.href = objUrl;
+      tmp.download = `${state.selectedJobId || "boq"}.${kind}`;
+      document.body.appendChild(tmp);
+      tmp.click();
+      tmp.remove();
+      URL.revokeObjectURL(objUrl);
+    } catch (_err) {
+      // Leave quiet on aborted download
+    }
+  });
 }
 
 function renderBoqTable(job) {

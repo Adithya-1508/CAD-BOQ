@@ -494,6 +494,10 @@ class BOQWorkflowState(TypedDict, total=False):
     requires_human_approval: bool
     human_decision: dict[str, Any] | None
     overridden_element_ids: list[str]
+    # Feature 010 additive override isolation & bridge substitution tracking
+    override_validation_pending: bool
+    validated_with_override: bool
+    bridge_substitutions: list[dict[str, Any]]
 
     # Final output & telemetry
     final_status: Literal["pending", "approved", "approved_with_override", "rejected", "failed"]

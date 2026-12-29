@@ -34,7 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from langchain_core.runnables import RunnableLambda
 from langserve import add_routes
 
-from gpu_guard import get_vram_snapshot, gpu_guard
+from gpu_guard import get_vram_snapshot, gpu_guard, safe_env_float, safe_env_int
 from intake_chain import DWGConversionError, convert_dwg_to_dxf_cpu, intake_chain
 from master_graph import close_master_graph, get_master_graph, resume_boq_workflow, run_boq_workflow
 from rates_db import (
@@ -188,7 +188,7 @@ def _validate_upload_magic(path: Path, suffix: str) -> None:
         if b"\x00" in head:
             raise HTTPException(status_code=400, detail="Invalid or spoofed .dxf file header (unexpected binary data).")
         try:
-            text = head.decode("utf-8")
+            text = head.decode("utf-8-sig")
         except UnicodeDecodeError:
             text = head.decode("latin-1", errors="ignore")
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -202,6 +202,16 @@ def _validate_upload_magic(path: Path, suffix: str) -> None:
         raise HTTPException(status_code=400, detail="Invalid or spoofed .dxf file header.")
 
 
+def _sanitize_upload_filename(raw_name: str | None, suffix: str) -> str:
+    """Sanitize and truncate upload filenames (< 120 chars) with a 64-bit random hex prefix."""
+    stem = Path(raw_name or "plan").stem
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", stem)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-") or "plan"
+    prefix = uuid.uuid4().hex[:16]  # 64-bit random prefix
+    max_stem = max(8, 119 - len(prefix) - 1 - len(suffix))
+    return f"{prefix}_{cleaned[:max_stem]}{suffix}"
+
+
 def cleanup_stale_uploads(
     uploads_dir: Path | str | None = None,
     max_age_hours: float | None = None,
@@ -209,11 +219,7 @@ def cleanup_stale_uploads(
     """Remove stale upload files and conv_* directories older than UPLOAD_TTL_HOURS."""
     root = Path(uploads_dir or os.getenv("UPLOADS_DIR", "uploads"))
     if max_age_hours is None:
-        raw_ttl = os.getenv("UPLOAD_TTL_HOURS", "24")
-        try:
-            ttl_hours = float(raw_ttl)
-        except ValueError:
-            ttl_hours = 24.0
+        ttl_hours = safe_env_float("UPLOAD_TTL_HOURS", 24.0, min_val=0.0)
     else:
         ttl_hours = float(max_age_hours)
 
@@ -238,12 +244,7 @@ def cleanup_stale_uploads(
 
 
 def _get_max_upload_bytes() -> int:
-    raw = os.getenv("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024))
-    try:
-        val = int(raw)
-        return val if val > 0 else 50 * 1024 * 1024
-    except ValueError:
-        return 50 * 1024 * 1024
+    return safe_env_int("MAX_UPLOAD_BYTES", 50 * 1024 * 1024, min_val=1)
 
 
 @app.middleware("http")
@@ -323,6 +324,7 @@ def _format_job_response(rec) -> dict[str, Any]:
         "retry_count": state.get("retry_count"),
         "agent_mode": state.get("agent_mode"),
         "agent_fallback_used": state.get("agent_fallback_used"),
+        "bridge_substitutions": state.get("bridge_substitutions", []),
         "agent_steps": state.get("agent_steps"),
         "partition_telemetry": state.get("partition_telemetry", []),
         "agent_todos": state.get("agent_todos", []),
@@ -411,6 +413,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
             run_vision=req.run_vision,
             skip_llm_audit=req.skip_llm_audit,
             model_name=os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
+            partition_max_items=req.partition_max_items,
         )
         cached = get_cached_run(cache_key)
         if cached is not None:
@@ -460,7 +463,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
     thread_id = f"boq-{uuid.uuid4().hex}"
 
     async def _run() -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await gpu_guard.run_blocking(
             run_boq_workflow,
             file_path=str(target),
             project_name=req.project_name,
@@ -517,7 +520,7 @@ async def generate_boq_upload(
         )
 
     max_bytes = _get_max_upload_bytes()
-    saved_path = uploads_dir / f"{uuid.uuid4().hex[:8]}_{Path(file.filename or 'plan').name}"
+    saved_path = uploads_dir / _sanitize_upload_filename(file.filename, suffix)
     total_written = 0
 
     def _write_chunk(path: Path, data: bytes, append: bool) -> None:
@@ -553,10 +556,12 @@ async def generate_boq_upload(
 
     target_path = saved_path
     if suffix == ".dwg":
+        out_dir = uploads_dir / f"conv_{uuid.uuid4().hex[:16]}"
         try:
-            out_dir = uploads_dir / f"conv_{uuid.uuid4().hex[:8]}"
             target_path = await asyncio.to_thread(convert_dwg_to_dxf_cpu, saved_path, out_dir)
         except DWGConversionError as exc:
+            saved_path.unlink(missing_ok=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
             return JSONResponse(
                 status_code=422,
                 content={
@@ -565,6 +570,10 @@ async def generate_boq_upload(
                     "install_hint": exc.install_hint,
                 },
             )
+        except Exception:
+            saved_path.unlink(missing_ok=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
+            raise
 
     req = GenerateBOQRequest(
         file_path=str(target_path),
@@ -617,7 +626,7 @@ async def resume_boq(req: ResumeBOQRequest) -> dict[str, Any]:
         )
 
     async def _resume() -> dict[str, Any]:
-        return await asyncio.to_thread(resume_boq_workflow, req.thread_id, req.decision)
+        return await gpu_guard.run_blocking(resume_boq_workflow, req.thread_id, req.decision)
 
     prev_vals = snap.values or {}
     try:

@@ -47,10 +47,10 @@ def _style_header_row(ws, row_idx: int, col_count: int) -> None:
 
 
 def _safe_excel_text(value: Any) -> Any:
-    """Neutralize Excel formula injection on untrusted string cells while leaving numbers/None intact."""
+    """Neutralize Excel/CSV formula injection on untrusted string cells while leaving numbers/None intact."""
     if not isinstance(value, str):
         return value
-    if value.startswith(("=", "+", "-", "@")) or value.lstrip(" \t\r").startswith(("=", "+", "@")):
+    if value.startswith(("=", "+", "-", "@")) or value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
         return f"'{value}"
     return value
 

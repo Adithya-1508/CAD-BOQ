@@ -74,6 +74,8 @@ def _make_boq(rate_book_id: str = "IN-BASE-2026") -> BOQEstimate:
                 quantity=60.0,
                 unit_rate=float(w_row["unit_rate"]),
                 total_price=w_tot,
+                gst_pct=18.0,
+                gst_amount=round(w_tot * 1.05 * 0.18, 2),
                 rate_book_id=rate_book_id,
             ),
             BOQLineItem(
@@ -86,6 +88,8 @@ def _make_boq(rate_book_id: str = "IN-BASE-2026") -> BOQEstimate:
                 quantity=1.0,
                 unit_rate=float(d_row["unit_rate"]),
                 total_price=d_tot,
+                gst_pct=18.0,
+                gst_amount=round(d_tot * 1.05 * 0.18, 2),
                 rate_book_id=rate_book_id,
             ),
         ],

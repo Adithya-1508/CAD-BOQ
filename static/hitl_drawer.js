@@ -25,13 +25,14 @@ function debounce(fn, waitMs = 200) {
 }
 
 export class HitlDrawer {
-  constructor({ drawerEl, backdropEl, subEl, bodyEl, onResumed, onAliasChanged }) {
+  constructor({ drawerEl, backdropEl, subEl, bodyEl, onResumed, onAliasChanged, fetcher }) {
     this.drawerEl = drawerEl;
     this.backdropEl = backdropEl || null;
     this.subEl = subEl;
     this.bodyEl = bodyEl;
     this.onResumed = onResumed;
     this.onAliasChanged = onAliasChanged;
+    this.fetcher = fetcher || fetch;
     this.currentJob = null;
     this.selections = {};
     this._openToken = 0;
@@ -77,7 +78,7 @@ export class HitlDrawer {
     if (!this._statusBannerEl) return;
     this._setSubmitButtonsEnabled(false);
     try {
-      const resp = await fetch(`/status/${encodeURIComponent(threadId)}`);
+      const resp = await this.fetcher(`/status/${encodeURIComponent(threadId)}`);
       if (token !== this._openToken) return;
       if (!resp.ok) {
         this._threadResolvable = false;
@@ -327,7 +328,7 @@ export class HitlDrawer {
             limit: "10",
           });
           try {
-            const resp = await fetch(`/rates/search?${params.toString()}`);
+            const resp = await this.fetcher(`/rates/search?${params.toString()}`);
             if (!resp.ok) return;
             const data = await resp.json();
             resultsBox.replaceChildren();
@@ -552,7 +553,7 @@ export class HitlDrawer {
     btnEl.textContent = "Resuming…";
     this._setSubmitButtonsEnabled(false);
     try {
-      const resp = await fetch("/resume-boq", {
+      const resp = await this.fetcher("/resume-boq", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -598,12 +599,13 @@ export class HitlDrawer {
 }
 
 export class AliasModal {
-  constructor({ modalEl, subEl, bodyEl, getClientId, onChanged }) {
+  constructor({ modalEl, subEl, bodyEl, getClientId, onChanged, fetcher }) {
     this.modalEl = modalEl;
     this.subEl = subEl;
     this.bodyEl = bodyEl;
     this.getClientId = getClientId;
     this.onChanged = onChanged;
+    this.fetcher = fetcher || fetch;
   }
 
   async open() {
@@ -619,7 +621,7 @@ export class AliasModal {
     const clientId = (this.getClientId() || "default").trim() || "default";
     this.bodyEl.replaceChildren(makeEl("div", "empty-state", "Loading firm layer aliases..."));
     try {
-      const resp = await fetch(`/aliases?client_id=${encodeURIComponent(clientId)}`);
+      const resp = await this.fetcher(`/aliases?client_id=${encodeURIComponent(clientId)}`);
       if (!resp.ok) {
         this.bodyEl.replaceChildren(makeEl("div", "inline-alert", `HTTP ${resp.status}`));
         return;
@@ -643,7 +645,7 @@ export class AliasModal {
         del.type = "button";
         del.addEventListener("click", async () => {
           del.disabled = true;
-          const dr = await fetch(`/aliases/${a.alias_id}`, { method: "DELETE" });
+          const dr = await this.fetcher(`/aliases/${a.alias_id}`, { method: "DELETE" });
           if (dr.ok) {
             await this.refresh();
             if (typeof this.onChanged === "function") this.onChanged();

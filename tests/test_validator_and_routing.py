@@ -91,6 +91,8 @@ def _sample_boq(*, corrupt_item1_total: float = 0.0, wrong_rate: bool = False) -
                 quantity=60.0,
                 unit_rate=w_rate,
                 total_price=w_total,
+                gst_pct=18.0,
+                gst_amount=round(w_total * 1.05 * 0.18, 2),
             ),
             BOQLineItem(
                 item_no=2,
@@ -102,6 +104,8 @@ def _sample_boq(*, corrupt_item1_total: float = 0.0, wrong_rate: bool = False) -
                 quantity=1.0,
                 unit_rate=d_rate,
                 total_price=d_total,
+                gst_pct=18.0,
+                gst_amount=round(d_total * 1.05 * 0.18, 2),
             ),
         ],
         subtotal=subtotal,

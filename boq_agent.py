@@ -36,7 +36,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
-from gpu_guard import build_chat_ollama
+from gpu_guard import build_chat_ollama, safe_env_int
 from rates_db import (
     DEFAULT_RATE_BOOK_ID,
     batch_search_rate_catalog,
@@ -361,10 +361,13 @@ def compute_boq_from_selections(
     enable_wastage: bool = False,
     contingency_pct: float = 5.0,
     partition_count: int = 1,
+    diagnostics: dict[str, Any] | None = None,
+    track_omissions: bool = False,
 ) -> tuple[BOQEstimate, list[str], dict[str, list[dict[str, Any]]]]:
     """Pure Python deterministic costing engine turning mapping selections into a verified BOQEstimate.
 
     Returns (boq_estimate, unresolved_elements, catalog_miss_hints).
+    Optional `diagnostics` dict receives `bridge_substitutions` and `ambiguity_warnings` (Feature 010).
     """
     book = _require_rate_book(rate_book_id)
     effective_currency = (currency or book["currency"]).strip().upper()
@@ -381,6 +384,8 @@ def compute_boq_from_selections(
     items: list[BOQLineItem] = []
     unresolved_elements: list[str] = []
     catalog_miss_hints: dict[str, list[dict[str, Any]]] = {}
+    bridge_subs: list[dict[str, Any]] = []
+    ambiguity_warnings: list[str] = []
     any_assembly_expanded = False
 
     ordered_elements = sorted(
@@ -483,6 +488,7 @@ def compute_boq_from_selections(
 
         # Standard single-line resolution (NO silent fallback to OTHER-MISC)
         rate_row: dict[str, Any] | None = None
+        bridge_reason: str | None = None
         explicitly_unresolved = bool(
             sel is not None and (sel.unresolved or sel.rate_code.upper() == "UNRESOLVED")
         )
@@ -500,6 +506,14 @@ def compute_boq_from_selections(
                     rate_row = candidate
                 elif candidate is not None and candidate["unit"] == el.unit and el.category == "other":
                     rate_row = candidate
+                else:
+                    bridge_reason = (
+                        "unknown_rate_code"
+                        if candidate is None
+                        else f"incompatible_rate_code({candidate['category']}/{candidate['unit']} vs {el.category}/{el.unit})"
+                    )
+            elif track_omissions:
+                bridge_reason = "omitted_by_agent"
 
             if rate_row is None:
                 # Verify via deterministic exact + FTS5 BM25 search with non-category overlap cutoff.
@@ -510,6 +524,23 @@ def compute_boq_from_selections(
                     rate_book_id=rate_book_id,
                     allow_fallback=False,
                 )
+                if rate_row is not None and bridge_reason is not None:
+                    bridge_subs.append(
+                        {
+                            "element_id": el.element_id,
+                            "requested_rate_code": sel.rate_code if sel is not None else None,
+                            "substituted_rate_code": rate_row["rate_code"],
+                            "reason": bridge_reason,
+                        }
+                    )
+
+        if rate_row is not None and rate_row.get("ambiguous"):
+            amb_msg = str(
+                rate_row.get("ambiguity_warning")
+                or f"AMBIGUOUS_RATE_MATCH: element '{el.element_id}' matched multiple candidates; selected '{rate_row['rate_code']}'."
+            )
+            if amb_msg not in ambiguity_warnings:
+                ambiguity_warnings.append(amb_msg)
 
         if rate_row is None:
             unresolved_elements.append(el.element_id)
@@ -555,6 +586,20 @@ def compute_boq_from_selections(
         assumptions.append(
             f"WARNING: Unresolved out-of-catalog elements escalated for HITL review: {', '.join(unresolved_elements)}."
         )
+    if bridge_subs:
+        sub_summary = ", ".join(
+            f"{b['element_id']}:{b['requested_rate_code']}->{b['substituted_rate_code']}"
+            for b in bridge_subs[:8]
+        )
+        assumptions.append(
+            f"DETERMINISTIC_BRIDGE_SUBSTITUTION: substituted {len(bridge_subs)} selection(s) via FTS5 ({sub_summary})."
+        )
+    for amb_msg in ambiguity_warnings:
+        assumptions.append(amb_msg)
+
+    if diagnostics is not None:
+        diagnostics.setdefault("bridge_substitutions", []).extend(bridge_subs)
+        diagnostics.setdefault("ambiguity_warnings", []).extend(ambiguity_warnings)
 
     boq = BOQEstimate(
         project_name=project_name,
@@ -620,6 +665,7 @@ def patch_boq_items(
     *,
     rate_book_id: str | None = None,
     enable_wastage: bool | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[BOQEstimate, list[str], dict[str, list[dict[str, Any]]]]:
     """Patch ONLY failing line items (repair_item_nos) and leave passing items byte-for-byte unchanged."""
     rb_id = rate_book_id or existing_boq.rate_book_id
@@ -632,6 +678,8 @@ def patch_boq_items(
 
     unresolved_elements: list[str] = []
     catalog_miss_hints: dict[str, list[dict[str, Any]]] = {}
+    bridge_subs: list[dict[str, Any]] = []
+    ambiguity_warnings: list[str] = []
     patched_items: list[BOQLineItem] = []
 
     for item in existing_boq.items:
@@ -645,11 +693,13 @@ def patch_boq_items(
         sel = sel_by_el.get(item.element_id) or sel_by_el.get(lookup_id)
 
         rate_row: dict[str, Any] | None = None
+        bridge_reason: str | None = None
         if sel is not None and not sel.unresolved and sel.rate_code.upper() != "UNRESOLVED":
             candidate = get_rate_by_code(sel.rate_code, rate_book_id=rb_id)
             if candidate is not None and candidate["unit"] == item.unit:
                 rate_row = candidate
             elif candidate is not None:
+                bridge_reason = f"unit_mismatch({candidate['unit']}!={item.unit})"
                 logger.warning(
                     "Diff-only repair rejected unit mismatch for item %d (%s: %s != %s).",
                     item.item_no,
@@ -657,12 +707,33 @@ def patch_boq_items(
                     candidate["unit"],
                     item.unit,
                 )
+            else:
+                bridge_reason = "unknown_rate_code"
+        elif sel is None:
+            bridge_reason = "omitted_by_agent"
         if rate_row is None:
             existing_row = get_rate_by_code(item.rate_code, rate_book_id=rb_id)
             if existing_row is not None and existing_row["unit"] == item.unit:
                 rate_row = existing_row
         if rate_row is None and src_el is not None:
             rate_row = find_best_rate(src_el.category, src_el.subtype, item.unit, rate_book_id=rb_id)
+
+        if rate_row is not None and bridge_reason is not None and (sel is None or sel.rate_code != rate_row["rate_code"]):
+            bridge_subs.append(
+                {
+                    "element_id": item.element_id,
+                    "requested_rate_code": sel.rate_code if sel is not None else None,
+                    "substituted_rate_code": rate_row["rate_code"],
+                    "reason": bridge_reason,
+                }
+            )
+        if rate_row is not None and rate_row.get("ambiguous"):
+            amb_msg = str(
+                rate_row.get("ambiguity_warning")
+                or f"AMBIGUOUS_RATE_MATCH: element '{item.element_id}' selected '{rate_row['rate_code']}'."
+            )
+            if amb_msg not in ambiguity_warnings:
+                ambiguity_warnings.append(amb_msg)
 
         if rate_row is None:
             unresolved_elements.append(lookup_id)
@@ -697,6 +768,21 @@ def patch_boq_items(
     final_items, subtotal, contingency_amount, tax_pct, tax_amount, grand_total = _recompute_totals(
         patched_items, book=book, contingency_pct=existing_boq.contingency_pct
     )
+    assumptions = list(existing_boq.assumptions)
+    if bridge_subs:
+        sub_summary = ", ".join(
+            f"{b['element_id']}:{b['requested_rate_code']}->{b['substituted_rate_code']}"
+            for b in bridge_subs[:8]
+        )
+        assumptions.append(
+            f"DETERMINISTIC_BRIDGE_SUBSTITUTION: patched {len(bridge_subs)} selection(s) via fallback ({sub_summary})."
+        )
+    for amb_msg in ambiguity_warnings:
+        if amb_msg not in assumptions:
+            assumptions.append(amb_msg)
+    if diagnostics is not None:
+        diagnostics.setdefault("bridge_substitutions", []).extend(bridge_subs)
+        diagnostics.setdefault("ambiguity_warnings", []).extend(ambiguity_warnings)
     updated_boq = existing_boq.model_copy(
         update={
             "items": final_items,
@@ -705,6 +791,7 @@ def patch_boq_items(
             "tax_pct": tax_pct,
             "tax_amount": tax_amount,
             "grand_total": grand_total,
+            "assumptions": assumptions,
         }
     )
     return updated_boq, unresolved_elements, catalog_miss_hints
@@ -964,7 +1051,7 @@ def _invoke_deep_agent_for_selections(
     )
 
     # Bounded recursion limit (default 24, matching middleware overhead: ~7 steps per tool turn).
-    recursion_limit = int(os.getenv("DEEPAGENT_RECURSION_LIMIT", "24"))
+    recursion_limit = safe_env_int("DEEPAGENT_RECURSION_LIMIT", 24, min_val=1)
     todos: list[dict[str, Any]] = []
     vfs_keys: list[str] = []
     mode = "deepagent_zero_math"
@@ -1095,6 +1182,7 @@ def run_boq_estimator(
             "virtual_fs_snapshot": ["/workspace/batch_inventory.json"],
             "agent_mode": "edge_case_fast_path",
             "agent_fallback_used": False,
+            "bridge_substitutions": [],
             "agent_steps": 0,
             "partition_telemetry": [],
             "partitions": [],
@@ -1185,6 +1273,7 @@ def run_boq_estimator(
                 ).model_dump()
             )
 
+        repair_diagnostics: dict[str, Any] = {}
         patched_boq, unresolved, hints = patch_boq_items(
             prev,
             inventory,
@@ -1192,7 +1281,11 @@ def run_boq_estimator(
             repair_item_nos,
             rate_book_id=rate_book_id,
             enable_wastage=enable_wastage,
+            diagnostics=repair_diagnostics,
         )
+        repair_bridge_subs = list(repair_diagnostics.get("bridge_substitutions") or [])
+        if repair_bridge_subs:
+            any_fallback = True
         dedup_vfs = sorted(set(all_vfs_keys))
         return {
             "boq_draft": patched_boq.model_dump(),
@@ -1200,6 +1293,7 @@ def run_boq_estimator(
             "virtual_fs_snapshot": dedup_vfs,
             "agent_mode": f"diff_repair:{modes[0]}" if single_chunk else f"diff_repair:chunked({len(chunks)})",
             "agent_fallback_used": any_fallback,
+            "bridge_substitutions": repair_bridge_subs,
             "agent_steps": total_steps,
             "partition_telemetry": repair_telemetry,
             "partitions": repair_partitions,
@@ -1232,6 +1326,7 @@ def run_boq_estimator(
         modes.append(mode)
         part_telemetry.append(telemetry)
 
+    cost_diagnostics: dict[str, Any] = {}
     boq, unresolved, hints = compute_boq_from_selections(
         all_selections,
         inventory,
@@ -1241,10 +1336,13 @@ def run_boq_estimator(
         expand_assemblies=expand_assemblies,
         enable_wastage=enable_wastage,
         partition_count=len(partitions),
+        diagnostics=cost_diagnostics,
+        track_omissions=True,
     )
+    bridge_subs = list(cost_diagnostics.get("bridge_substitutions") or [])
 
     agent_mode = modes[0] if len(set(modes)) == 1 else f"multi_partition({len(partitions)}):{modes[0]}"
-    any_fallback = any(bool(t["fallback_used"]) for t in part_telemetry)
+    any_fallback = any(bool(t["fallback_used"]) for t in part_telemetry) or bool(bridge_subs)
     total_steps = sum(int(t["agent_steps"]) for t in part_telemetry)
 
     # Deterministic verification hook for exercising cyclic diff-only retry loop end-to-end.
@@ -1260,6 +1358,7 @@ def run_boq_estimator(
         "virtual_fs_snapshot": all_vfs_keys,
         "agent_mode": agent_mode,
         "agent_fallback_used": any_fallback,
+        "bridge_substitutions": bridge_subs,
         "agent_steps": total_steps,
         "partition_telemetry": part_telemetry,
         "partitions": [p.model_dump() for p, _ in partitions],

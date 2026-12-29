@@ -845,7 +845,7 @@ def generate_all_samples(
         else:
             meta = fn(fp)
         manifest[fname] = {
-            "file_path": str(fp),
+            "file_path": fp.as_posix(),
             "description": desc,
             "suite": "baseline",
             "modality": modality,
@@ -878,7 +878,7 @@ def generate_all_samples(
             fp = out_dir / fname
             meta = fn(fp)
             manifest[fname] = {
-                "file_path": str(fp),
+                "file_path": fp.as_posix(),
                 "description": desc,
                 **meta,
             }

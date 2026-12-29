@@ -486,7 +486,7 @@ def _load_examples(subset: str = "all") -> list[dict[str, Any]]:
             {
                 "inputs": {
                     "case_name": name,
-                    "file_path": meta["file_path"],
+                    "file_path": str(meta["file_path"]).replace("\\", "/"),
                     "project_name": f"Eval-{name}",
                     "suite": suite,
                     "modality": str(meta.get("modality", "vector")),
@@ -548,7 +548,7 @@ def _run_deterministic_case(inputs: dict[str, Any]) -> dict[str, Any]:
     from validator import has_non_retryable_error, validate_boq
 
     init_rates_db()
-    fp = Path(inputs["file_path"])
+    fp = Path(str(inputs["file_path"]).replace("\\", "/"))
     client_id = "eval-det"
 
     with _temp_aliases_context(inputs, client_id):
@@ -633,7 +633,7 @@ def _run_live_case(inputs: dict[str, Any], *, run_vision: bool = True) -> dict[s
     client_id = "eval-live"
     with _temp_aliases_context(inputs, client_id):
         result = run_boq_workflow(
-            file_path=inputs["file_path"],
+            file_path=str(inputs["file_path"]).replace("\\", "/"),
             project_name=inputs.get("project_name", "Eval Case"),
             thread_id=f"eval-{inputs['case_name'].replace('.', '-')}-{uuid.uuid4().hex[:8]}",
             run_vision=run_vision,

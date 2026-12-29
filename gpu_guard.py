@@ -9,9 +9,11 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
+import math
 import os
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -23,6 +25,38 @@ from langchain_ollama import ChatOllama
 
 load_dotenv()
 logger = logging.getLogger(__name__)
+
+
+def safe_env_int(name: str, default: int, *, min_val: int | None = None) -> int:
+    """Safely parse an integer environment variable with fallback default and optional lower bound."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = int(raw.strip())
+        if min_val is not None and val < min_val:
+            raise ValueError(f"must be >= {min_val}")
+        return val
+    except (TypeError, ValueError):
+        logger.warning("Invalid integer env %s=%r; falling back to %d.", name, raw, default)
+        return default
+
+
+def safe_env_float(name: str, default: float, *, min_val: float | None = None) -> float:
+    """Safely parse a finite float environment variable with fallback default and optional lower bound."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = float(raw.strip())
+        if not math.isfinite(val):
+            raise ValueError("must be finite")
+        if min_val is not None and val < min_val:
+            raise ValueError(f"must be >= {min_val}")
+        return val
+    except (TypeError, ValueError):
+        logger.warning("Invalid float env %s=%r; falling back to %s.", name, raw, default)
+        return default
 
 
 def flush_cuda_cache(stage: str = "unspecified") -> dict[str, Any]:
@@ -49,7 +83,7 @@ def flush_cuda_cache(stage: str = "unspecified") -> dict[str, Any]:
 
 def get_vram_snapshot(stage: str = "check") -> dict[str, Any]:
     """Query nvidia-smi for current GTX 1650 VRAM usage in MiB."""
-    warn_mb = int(os.getenv("MAX_VRAM_MB_WARN", "3584"))
+    warn_mb = safe_env_int("MAX_VRAM_MB_WARN", 3584, min_val=1)
     try:
         proc = subprocess.run(
             [
@@ -115,9 +149,9 @@ def build_chat_ollama(
         model=model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
         base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
         temperature=temperature,
-        num_ctx=num_ctx if num_ctx is not None else int(os.getenv("OLLAMA_NUM_CTX", "4096")),
+        num_ctx=num_ctx if num_ctx is not None else safe_env_int("OLLAMA_NUM_CTX", 4096, min_val=512),
         num_batch=(
-            num_batch if num_batch is not None else int(os.getenv("OLLAMA_NUM_BATCH", "128"))
+            num_batch if num_batch is not None else safe_env_int("OLLAMA_NUM_BATCH", 128, min_val=1)
         ),
         keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "5m"),
         **kwargs,
@@ -161,6 +195,9 @@ class GPUGuard:
         self.jobs: dict[str, JobRecord] = {}
         self.thread_to_job: dict[str, str] = {}
         self.active_resumes: set[str] = set()
+        self._active_release: tuple[dict[str, bool], Callable[[], None]] | None = None
+        self._live_worker_threads: int = 0
+        self._thread_lock = threading.Lock()
 
     def try_claim_resume(self, thread_id: str) -> bool:
         """Synchronously claim a thread_id for /resume-boq to prevent concurrent double-resumes."""
@@ -334,17 +371,62 @@ class GPUGuard:
         await self._queue.put(_QueueItem(record=record, coro_factory=coro_factory, future=fut))
         return record, fut
 
+    async def run_blocking(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute a blocking callable in a daemon thread while keeping GPU semaphore & resume claim
+        held until the thread actually exits (prevents H6 timeout overlap on 4 GB VRAM).
+        """
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        release_cb: Callable[[], None] | None = None
+        if self._active_release is not None:
+            release_state, cb = self._active_release
+            release_state["handed_off"] = True
+            release_cb = cb
+
+        with self._thread_lock:
+            self._live_worker_threads += 1
+
+        def _runner() -> None:
+            try:
+                res = fn(*args, **kwargs)
+            except BaseException as exc:
+                if not fut.done():
+                    try:
+                        loop.call_soon_threadsafe(
+                            lambda e=exc: fut.set_exception(e) if not fut.done() else None
+                        )
+                    except RuntimeError:
+                        pass
+            else:
+                if not fut.done():
+                    try:
+                        loop.call_soon_threadsafe(
+                            lambda r=res: fut.set_result(r) if not fut.done() else None
+                        )
+                    except RuntimeError:
+                        pass
+            finally:
+                with self._thread_lock:
+                    self._live_worker_threads = max(0, self._live_worker_threads - 1)
+                if release_cb is not None:
+                    try:
+                        loop.call_soon_threadsafe(release_cb)
+                    except RuntimeError:
+                        pass
+
+        t = threading.Thread(target=_runner, name="gpu-blocking-worker", daemon=True)
+        t.start()
+        return await fut
+
     @staticmethod
     def _resolve_timeout_sec() -> float:
-        raw = os.getenv("JOB_TIMEOUT_SECONDS", "600")
-        try:
-            val = float(raw)
-            if val <= 0:
-                raise ValueError("must be > 0")
-            return val
-        except ValueError:
-            logger.warning("Invalid JOB_TIMEOUT_SECONDS=%r; falling back to 600s.", raw)
-            return 600.0
+        val = safe_env_float("JOB_TIMEOUT_SECONDS", 600.0, min_val=0.01)
+        return val
 
     async def _worker_loop(self) -> None:
         assert self._queue is not None
@@ -355,13 +437,34 @@ class GPUGuard:
                 break
 
             rec = item.record
+            release_state = {"handed_off": False, "released": False, "sem_acquired": False}
+            sem_ref = self.semaphore
+            tid_ref = rec.thread_id
+
+            def _release_resources(
+                _rs: dict[str, bool] = release_state,
+                _tid: str = tid_ref,
+                _sem: asyncio.Semaphore = sem_ref,
+            ) -> None:
+                if _rs["released"]:
+                    return
+                _rs["released"] = True
+                self.release_resume(_tid)
+                if _rs["sem_acquired"]:
+                    _sem.release()
+
             try:
                 rec.status = "running"
                 rec.started_at = time.time()
-                self._persist_job(rec)
+                try:
+                    self._persist_job(rec)
+                except Exception as exc:
+                    raise exc
                 timeout_sec = self._resolve_timeout_sec()
-                async with self.semaphore:
-                    payload = await asyncio.wait_for(item.coro_factory(), timeout=timeout_sec)
+                await sem_ref.acquire()
+                release_state["sem_acquired"] = True
+                self._active_release = (release_state, _release_resources)
+                payload = await asyncio.wait_for(item.coro_factory(), timeout=timeout_sec)
                 rec.result = payload
                 next_nodes = list(payload.get("next", []))
                 rec.next_nodes = next_nodes
@@ -373,18 +476,29 @@ class GPUGuard:
                 timeout_sec = self._resolve_timeout_sec()
                 logger.error("GPU job %s (thread %s) timed out after %.1fs", rec.job_id, rec.thread_id, timeout_sec)
                 rec.status = "failed"
-                rec.error = f"JobTimeoutError: exceeded {timeout_sec:.0f}s wall-clock limit"
+                rec.error = f"JobTimeoutError: exceeded {timeout_sec:.2f}s wall-clock limit"
             except Exception as exc:
                 logger.exception("GPU job %s (thread %s) failed: %s", rec.job_id, rec.thread_id, exc)
                 rec.status = "failed"
                 rec.error = f"{type(exc).__name__}: {exc}"
             finally:
+                self._active_release = None
                 rec.finished_at = time.time()
-                self.release_resume(rec.thread_id)
-                self._persist_job(rec)
-                flush_cuda_cache(stage=f"job_done:{rec.job_id}")
+                try:
+                    self._persist_job(rec)
+                except Exception as exc:
+                    logger.debug("Final job persist skipped for %s: %s", rec.job_id, exc)
+                # Feature 010 (#15): Resolve caller future BEFORE cleanup / VRAM flush.
                 if not item.future.done():
                     item.future.set_result(rec)
+                try:
+                    flush_cuda_cache(stage=f"job_done:{rec.job_id}")
+                except Exception as exc:
+                    logger.debug("Post-job CUDA flush failed for %s: %s", rec.job_id, exc)
+                # Feature 010 (H6): Only release semaphore & resume claim here if no blocking
+                # worker thread took ownership (zombie threads release inside their own finally).
+                if not release_state["handed_off"]:
+                    _release_resources()
                 self._queue.task_done()
 
 

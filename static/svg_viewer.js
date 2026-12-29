@@ -30,13 +30,14 @@ function sanitizeSvgNode(node) {
 }
 
 export class SvgOverlayViewer {
-  constructor({ viewportEl, stageEl, placeholderEl, chipsEl, zoomReadoutEl, onSelectItem }) {
+  constructor({ viewportEl, stageEl, placeholderEl, chipsEl, zoomReadoutEl, onSelectItem, fetcher }) {
     this.viewportEl = viewportEl;
     this.stageEl = stageEl;
     this.placeholderEl = placeholderEl;
     this.chipsEl = chipsEl;
     this.zoomReadoutEl = zoomReadoutEl;
     this.onSelectItem = onSelectItem;
+    this.fetcher = fetcher || fetch;
 
     this.scale = 1;
     this.tx = 0;
@@ -204,7 +205,7 @@ export class SvgOverlayViewer {
 
   async load(url) {
     try {
-      const resp = await fetch(url, { cache: "no-store" });
+      const resp = await this.fetcher(url, { cache: "no-store" });
       if (!resp.ok) {
         this.showMessage(`SVG overlay unavailable (HTTP ${resp.status}).`);
         return;

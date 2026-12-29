@@ -1,6 +1,6 @@
 {
   "case_01_studio.dxf": {
-    "file_path": "samples\\case_01_studio.dxf",
+    "file_path": "samples/case_01_studio.dxf",
     "description": "1-room studio apartment (DXF metric)",
     "suite": "baseline",
     "modality": "vector",
@@ -62,7 +62,7 @@
     "expected_grand_total": 179754.12
   },
   "case_02_2bhk.dxf": {
-    "file_path": "samples\\case_02_2bhk.dxf",
+    "file_path": "samples/case_02_2bhk.dxf",
     "description": "2BHK residential floor plan (DXF metric)",
     "suite": "baseline",
     "modality": "vector",
@@ -133,7 +133,7 @@
     "expected_grand_total": 484263.15
   },
   "case_03_office.dxf": {
-    "file_path": "samples\\case_03_office.dxf",
+    "file_path": "samples/case_03_office.dxf",
     "description": "Small office suite with drywall & glass doors (DXF metric)",
     "suite": "baseline",
     "modality": "vector",
@@ -204,7 +204,7 @@
     "expected_grand_total": 461304.48
   },
   "case_04_scanned_plan.pdf": {
-    "file_path": "samples\\case_04_scanned_plan.pdf",
+    "file_path": "samples/case_04_scanned_plan.pdf",
     "description": "Rasterized retail kiosk plan (PDF OCR/vision path)",
     "suite": "baseline",
     "modality": "raster",
@@ -257,7 +257,7 @@
     "expected_grand_total": 238879.2
   },
   "case_05_corrupted_edge.pdf": {
-    "file_path": "samples\\case_05_corrupted_edge.pdf",
+    "file_path": "samples/case_05_corrupted_edge.pdf",
     "description": "Unscaled/ambiguous draft PDF (HITL interrupt edge case)",
     "suite": "baseline",
     "modality": "vector",
@@ -275,7 +275,7 @@
     "expected_grand_total": 0.0
   },
   "adv_01_imperial_ft.dxf": {
-    "file_path": "samples\\adv_01_imperial_ft.dxf",
+    "file_path": "samples/adv_01_imperial_ft.dxf",
     "description": "Imperial feet DXF ($INSUNITS=2)",
     "currency": "INR",
     "expected_elements": [
@@ -329,7 +329,7 @@
     "expected_max_retries": 2
   },
   "adv_02_imperial_in.dxf": {
-    "file_path": "samples\\adv_02_imperial_in.dxf",
+    "file_path": "samples/adv_02_imperial_in.dxf",
     "description": "Imperial inches DXF ($INSUNITS=1)",
     "currency": "INR",
     "expected_elements": [
@@ -383,7 +383,7 @@
     "expected_max_retries": 2
   },
   "adv_03_mislabeled_mm_as_m.dxf": {
-    "file_path": "samples\\adv_03_mislabeled_mm_as_m.dxf",
+    "file_path": "samples/adv_03_mislabeled_mm_as_m.dxf",
     "description": "Mislabeled mm-as-m DXF with consistent DIMENSIONs",
     "currency": "INR",
     "expected_elements": [
@@ -428,7 +428,7 @@
     "expected_max_retries": 2
   },
   "adv_04_conflicting_scale.dxf": {
-    "file_path": "samples\\adv_04_conflicting_scale.dxf",
+    "file_path": "samples/adv_04_conflicting_scale.dxf",
     "description": "Conflicting DIMENSIONs -> SCALE_UNKNOWN_REVIEW",
     "currency": "INR",
     "expected_elements": [],
@@ -447,7 +447,7 @@
     "expected_max_retries": 0
   },
   "adv_05_unclosed_gaps_3mm.dxf": {
-    "file_path": "samples\\adv_05_unclosed_gaps_3mm.dxf",
+    "file_path": "samples/adv_05_unclosed_gaps_3mm.dxf",
     "description": "Unclosed 3mm gaps -> shapely snap & polygonize",
     "currency": "INR",
     "expected_elements": [
@@ -492,7 +492,7 @@
     "expected_max_retries": 2
   },
   "adv_06_nonstandard_layers.dxf": {
-    "file_path": "samples\\adv_06_nonstandard_layers.dxf",
+    "file_path": "samples/adv_06_nonstandard_layers.dxf",
     "description": "Non-standard firm CAD layers for alias override",
     "currency": "INR",
     "expected_elements": [
@@ -554,7 +554,7 @@
     "expected_max_retries": 2
   },
   "adv_07_rotated_viewport.dxf": {
-    "file_path": "samples\\adv_07_rotated_viewport.dxf",
+    "file_path": "samples/adv_07_rotated_viewport.dxf",
     "description": "30-degree rotated floor plan & blocks",
     "currency": "INR",
     "expected_elements": [
@@ -607,7 +607,7 @@
     "expected_max_retries": 2
   },
   "adv_08_door_schedule_attribs.dxf": {
-    "file_path": "samples\\adv_08_door_schedule_attribs.dxf",
+    "file_path": "samples/adv_08_door_schedule_attribs.dxf",
     "description": "INSERT ATTRIBs & door/window schedule specs",
     "currency": "INR",
     "expected_elements": [
@@ -661,7 +661,7 @@
     "expected_max_retries": 2
   },
   "adv_09_multipage_mixed.pdf": {
-    "file_path": "samples\\adv_09_multipage_mixed.pdf",
+    "file_path": "samples/adv_09_multipage_mixed.pdf",
     "description": "3-page mixed vector/raster/schedule PDF",
     "currency": "INR",
     "expected_elements": [
@@ -715,7 +715,7 @@
     "expected_max_retries": 2
   },
   "adv_10_dense_raster_labels.pdf": {
-    "file_path": "samples\\adv_10_dense_raster_labels.pdf",
+    "file_path": "samples/adv_10_dense_raster_labels.pdf",
     "description": "High-density small-font scanned PDF (tiled OCR)",
     "currency": "INR",
     "expected_elements": [
@@ -778,7 +778,7 @@
     "expected_max_retries": 2
   },
   "adv_11_out_of_catalog_specialty.dxf": {
-    "file_path": "samples\\adv_11_out_of_catalog_specialty.dxf",
+    "file_path": "samples/adv_11_out_of_catalog_specialty.dxf",
     "description": "Out-of-catalog DXF FIX-CHILLER-50TR -> CATALOG_MISS_REVIEW",
     "currency": "INR",
     "expected_elements": [
@@ -820,7 +820,7 @@
     "expected_max_retries": 0
   },
   "adv_12_large_120_elements.dxf": {
-    "file_path": "samples\\adv_12_large_120_elements.dxf",
+    "file_path": "samples/adv_12_large_120_elements.dxf",
     "description": "122-element commercial plan exercising partitioning",
     "currency": "INR",
     "expected_elements": [
@@ -884,7 +884,7 @@
     "expected_max_retries": 2
   },
   "adv_13_nested_blocks.dxf": {
-    "file_path": "samples\\adv_13_nested_blocks.dxf",
+    "file_path": "samples/adv_13_nested_blocks.dxf",
     "description": "Nested composite INSERT blocks with rotation",
     "currency": "INR",
     "expected_elements": [
@@ -956,7 +956,7 @@
     "expected_max_retries": 2
   },
   "adv_14_hatched_rooms.dxf": {
-    "file_path": "samples\\adv_14_hatched_rooms.dxf",
+    "file_path": "samples/adv_14_hatched_rooms.dxf",
     "description": "HATCH-only room boundaries with column island hole",
     "currency": "INR",
     "expected_elements": [
@@ -992,7 +992,7 @@
     "expected_max_retries": 2
   },
   "adv_15_xref_paperspace.dxf": {
-    "file_path": "samples\\adv_15_xref_paperspace.dxf",
+    "file_path": "samples/adv_15_xref_paperspace.dxf",
     "description": "Unresolved XREF warning + ignored PAPERSPACE title block",
     "currency": "INR",
     "expected_elements": [

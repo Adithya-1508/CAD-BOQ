@@ -10,7 +10,7 @@ from typing import Any
 from langchain_core.prompts import ChatPromptTemplate
 
 from gpu_guard import build_chat_ollama
-from rates_db import DEFAULT_RATE_BOOK_ID, get_assembly, get_rate_book, get_rate_by_code
+from rates_db import DEFAULT_RATE_BOOK_ID, find_best_rate, get_assembly, get_rate_book, get_rate_by_code
 from schemas import (
     BOQEstimate,
     RawCADInventory,
@@ -117,22 +117,15 @@ def run_deterministic_validation(
             )
         )
 
-    # Locked C4: Fail-fast escalation for zero-geometry cover-sheet DXFs (keeps SCALE_UNKNOWN_REVIEW
-    # intact when units_detected == 'unknown', e.g., adv_04_conflicting_scale.dxf).
-    if (
-        not inventory.elements
-        and inventory.units_detected != "unknown"
-        and (
-            inventory.drawing_type == "dxf"
-            or any("NO_ARCHITECTURAL_ELEMENTS" in w for w in inventory.warnings)
-        )
-    ):
+    # Feature 010 (H8): Fail-fast escalation for zero-geometry DXFs AND empty PDFs
+    # (keeps SCALE_UNKNOWN_REVIEW intact when units_detected == 'unknown').
+    if not inventory.elements and inventory.units_detected != "unknown":
         issues.append(
             ValidationIssue(
                 severity="error",
                 code="NO_ELEMENTS_REVIEW",
                 message=(
-                    "Drawing contains zero billable architectural elements (cover/annotation-only sheet); "
+                    "Drawing contains zero billable architectural elements (blank/cover/annotation-only sheet); "
                     "human review required."
                 ),
             )
@@ -158,6 +151,19 @@ def run_deterministic_validation(
     children_by_parent: dict[str, list[Any]] = {}
     inventory_by_id = {el.element_id: el for el in inventory.elements}
     cont_pct_d = Decimal(str(boq.contingency_pct))
+    seen_ambig_msgs: set[str] = set()
+
+    # Feature 010 (#14): Surface any AMBIGUOUS_RATE_MATCH assumptions as visible validation warnings.
+    for assump in boq.assumptions:
+        if "AMBIGUOUS_RATE_MATCH" in assump and assump not in seen_ambig_msgs:
+            seen_ambig_msgs.add(assump)
+            issues.append(
+                ValidationIssue(
+                    severity="warning",
+                    code="AMBIGUOUS_RATE_MATCH",
+                    message=assump,
+                )
+            )
 
     for item in boq.items:
         # 0. Fabricated & duplicate element checks
@@ -230,7 +236,32 @@ def run_deterministic_validation(
             seen_assembly_parents.add(parent_id)
             children_by_parent.setdefault(parent_id, []).append(item)
             covered_element_ids.add(parent_id)
-            covered_element_ids.add(item.element_id)
+            # Feature 010 (H2): Assembly child element_id must be synthetic (scoped to parent_id:)
+            # and must NEVER collide with or mark another real RawCADInventory element as covered.
+            if item.element_id in inventory_by_id:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="ASSEMBLY_CHILD_ID_INVALID",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no}: assembly child element_id '{item.element_id}' "
+                            "collides with a real RawCADInventory element."
+                        ),
+                    )
+                )
+            elif not item.element_id.startswith(f"{parent_id}:"):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="ASSEMBLY_CHILD_ID_INVALID",
+                        item_no=item.item_no,
+                        message=(
+                            f"Item {item.item_no}: assembly child element_id '{item.element_id}' "
+                            f"must be synthetic and scoped to parent '{parent_id}:'."
+                        ),
+                    )
+                )
 
         # 1. Exact line arithmetic: (qty + wastage_qty) * unit_rate == total_price
         billable_qty = _q4(Decimal(str(item.quantity)) + Decimal(str(item.wastage_qty)))
@@ -252,13 +283,38 @@ def run_deterministic_validation(
         recomputed_subtotal_d += Decimal(str(item.total_price))
 
         line_taxable_d = Decimal(str(item.total_price)) * (Decimal("1") + cont_pct_d / Decimal("100"))
-        recomputed_slab_tax_d += (line_taxable_d * Decimal(str(item.gst_pct)) / Decimal("100")).quantize(
+        expected_line_gst_d = (line_taxable_d * Decimal(str(item.gst_pct)) / Decimal("100")).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
+        recomputed_slab_tax_d += expected_line_gst_d
+        # Feature 010 (C2 Option A): Unconditionally verify per-line gst_amount across both flat & category_slab.
+        if abs(float(expected_line_gst_d) - item.gst_amount) > 0.02:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="MATH_LINE_GST_MISMATCH",
+                    item_no=item.item_no,
+                    message=(
+                        f"Item {item.item_no} ({item.rate_code}): gst_amount {item.gst_amount:.2f} "
+                        f"differs from expected {float(expected_line_gst_d):.2f}."
+                    ),
+                    expected=f"{float(expected_line_gst_d):.2f}",
+                    actual=f"{item.gst_amount:.2f}",
+                )
+            )
 
-        # 2. Rate database integrity scoped to active rate_book_id (provisional allowed only on HITL overrides)
+        # Feature 010 (H1): Scope override relaxation STRICTLY to overridden element_ids (never global).
+        is_item_overridden = bool(
+            allow_rate_override
+            and (
+                item.element_id in override_set
+                or (item.parent_element_id is not None and item.parent_element_id in override_set)
+            )
+        )
+
+        # 2. Rate database integrity scoped to active rate_book_id (provisional allowed only on overridden item)
         db_row = get_rate_by_code(
-            item.rate_code, rate_book_id=rb_id, include_provisional=allow_rate_override
+            item.rate_code, rate_book_id=rb_id, include_provisional=is_item_overridden
         )
         if db_row is None:
             issues.append(
@@ -270,7 +326,7 @@ def run_deterministic_validation(
                 )
             )
         else:
-            if not allow_rate_override and abs(float(db_row["unit_rate"]) - item.unit_rate) > LINE_TOLERANCE:
+            if not is_item_overridden and abs(float(db_row["unit_rate"]) - item.unit_rate) > LINE_TOLERANCE:
                 issues.append(
                     ValidationIssue(
                         severity="error",
@@ -298,7 +354,7 @@ def run_deterministic_validation(
                         actual=item.unit,
                     )
                 )
-            if not allow_rate_override and str(db_row["category"]).lower() != item.category.lower():
+            if not is_item_overridden and str(db_row["category"]).lower() != item.category.lower():
                 issues.append(
                     ValidationIssue(
                         severity="error",
@@ -363,8 +419,28 @@ def run_deterministic_validation(
         # (Relaxed strictly for element_ids explicitly approved with allow_unit_override=True;
         # db_row["unit"] == item.unit, math, fabricated ID, dedup, and currency remain STRICT.)
         is_unit_overridden = bool(
-            allow_rate_override and allow_unit_override and item.element_id in override_set
+            item.parent_element_id is None and is_item_overridden and allow_unit_override
         )
+        if item.parent_element_id is None and src_el is not None:
+            amb = find_best_rate(
+                src_el.category,
+                src_el.subtype,
+                src_el.unit,
+                rate_book_id=rb_id,
+                allow_fallback=False,
+            )
+            if amb is not None and amb.get("ambiguous") and amb.get("rate_code") == item.rate_code:
+                amb_msg = str(amb.get("ambiguity_warning") or f"AMBIGUOUS_RATE_MATCH: {item.rate_code}")
+                if amb_msg not in seen_ambig_msgs:
+                    seen_ambig_msgs.add(amb_msg)
+                    issues.append(
+                        ValidationIssue(
+                            severity="warning",
+                            code="AMBIGUOUS_RATE_MATCH",
+                            item_no=item.item_no,
+                            message=amb_msg,
+                        )
+                    )
         if item.parent_element_id is None and src_el is not None and not is_unit_overridden:
             if src_el.unit != item.unit:
                 issues.append(
@@ -546,6 +622,24 @@ def run_deterministic_validation(
     gst_mode = boq.gst_mode or (book["gst_mode"] if book else "flat")
     if gst_mode == "category_slab":
         expected_tax = _q2(recomputed_slab_tax_d)
+        expected_eff_tax_pct = (
+            _q2(Decimal(str(expected_tax)) * Decimal("100") / Decimal(str(taxable_base)))
+            if taxable_base > 0
+            else 0.0
+        )
+        if abs(boq.tax_pct - expected_eff_tax_pct) > 0.05:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="GST_PCT_MISMATCH",
+                    message=(
+                        f"BOQ category_slab effective tax_pct {boq.tax_pct}% does not match "
+                        f"expected effective rate {expected_eff_tax_pct:.2f}%."
+                    ),
+                    expected=f"{expected_eff_tax_pct:.2f}",
+                    actual=f"{boq.tax_pct:.2f}",
+                )
+            )
     else:
         if book is not None and abs(boq.tax_pct - float(book["default_gst_pct"])) > 1e-4:
             issues.append(
