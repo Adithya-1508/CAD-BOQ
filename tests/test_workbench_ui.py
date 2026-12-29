@@ -14,10 +14,11 @@ from fastapi.testclient import TestClient
 import master_graph
 import server
 import state_store
+import validator
 from boq_agent import compute_boq_from_selections
 from gpu_guard import gpu_guard
 from rates_db import get_rate_by_code, init_rates_db
-from schemas import BOQLineSelection, ExtractedElement, RawCADInventory
+from schemas import BOQLineSelection, ExtractedElement, RawCADInventory, SemanticAuditResult
 
 
 def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path, Path]:
@@ -234,6 +235,15 @@ def test_full_ui_hitl_lifecycle_upload_to_xlsx(tmp_path: Path, monkeypatch: pyte
         with (
             patch.object(master_graph, "_run_intake_node", side_effect=fake_intake),
             patch.object(master_graph, "_run_boq_estimator_node", side_effect=fake_estimator),
+            patch.object(
+                validator,
+                "run_llm_semantic_audit",
+                return_value=SemanticAuditResult(
+                    audit_passed=True,
+                    summary="Mock semantic audit passed.",
+                    issues=[],
+                ),
+            ),
         ):
             master_graph._MASTER_GRAPH = master_graph.build_master_graph("sqlite")
             with TestClient(server.app) as client:
