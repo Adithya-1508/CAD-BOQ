@@ -31,6 +31,7 @@ class IntakeRequest(BaseModel):
         description="If False (default), preserves gross masonry qty and exposes net_area_m2 separately (IS 1200).",
     )
     ocr_tile_dpi: int = Field(default=250, ge=150, le=400)
+    pdf_text_char_budget: int = Field(default=8000, ge=1000, le=32000)
     # Feature 003 additive optional client scope for firm layer aliases
     client_id: str = Field(default="default")
 
@@ -398,6 +399,8 @@ class HumanDecision(BaseModel):
     notes: str = Field(default="")
     override_boq: BOQEstimate | None = None
     layer_aliases: list[LayerAlias] = Field(default_factory=list)
+    # Feature 008 additive: allow HITL override_items to change element unit/category/qty
+    allow_unit_override: bool = Field(default=True)
 
     @model_validator(mode="after")
     def validate_override_payload(self) -> "HumanDecision":
@@ -490,6 +493,7 @@ class BOQWorkflowState(TypedDict, total=False):
     # Human-in-the-loop (interrupt_before=["human_approval"])
     requires_human_approval: bool
     human_decision: dict[str, Any] | None
+    overridden_element_ids: list[str]
 
     # Final output & telemetry
     final_status: Literal["pending", "approved", "approved_with_override", "rejected", "failed"]

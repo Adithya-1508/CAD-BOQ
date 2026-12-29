@@ -11,6 +11,8 @@ from __future__ import annotations
 import base64
 import html
 import logging
+import math
+import os
 import re
 from pathlib import Path
 
@@ -22,6 +24,131 @@ from ezdxf.addons.drawing.svg import SVGBackend
 from schemas import BOQEstimate, RawCADInventory
 
 logger = logging.getLogger(__name__)
+
+MAX_SVG_BYTES = int(os.getenv("MAX_SVG_BYTES", str(120 * 1024)))
+_SIMPLIFIED_EXCLUDED_TOKENS = ("-PATT", "_PATT", "ANNO", "TTLB", "NPLT", "FURN", "SITE")
+
+
+def _compact_svg_numbers(svg_text: str) -> str:
+    """Round verbose decimal coordinates and collapse redundant whitespace to trim SVG payload."""
+    compacted = re.sub(r"(-?\d+\.\d)\d+", r"\1", svg_text)
+    compacted = re.sub(r"[ \t]{2,}", " ", compacted)
+    return compacted
+
+
+def _build_wireframe_svg(
+    msp,
+    *,
+    max_primitives: int = 600,
+) -> tuple[str, str]:
+    """Build a compact trade-priority SVG wireframe from DXF modelspace entities."""
+    segs: list[tuple[str, list[tuple[float, float]]]] = []
+    min_x, min_y = float("inf"), float("inf")
+    max_x, max_y = float("-inf"), float("-inf")
+
+    def _color_for_layer(layer_u: str) -> str:
+        if any(k in layer_u for k in ("WALL", "PAREDE", "MURO")):
+            return "#E53935"
+        if any(k in layer_u for k in ("DOOR", "ABERTURA", "PUERTA")):
+            return "#1E88E5"
+        if any(k in layer_u for k in ("WIN", "GLAZ", "JANELA", "VENTANA")):
+            return "#00ACC1"
+        if any(k in layer_u for k in ("ROOM", "FLR", "PISO")):
+            return "#43A047"
+        return "#64748B"
+
+    def _priority(layer_u: str) -> int:
+        if any(k in layer_u for k in ("WALL", "PAREDE", "MURO")):
+            return 0
+        if any(k in layer_u for k in ("DOOR", "ABERTURA", "PUERTA", "WIN", "GLAZ", "JANELA")):
+            return 1
+        if any(k in layer_u for k in ("ROOM", "FLR", "PISO")):
+            return 2
+        return 3
+
+    collected: list[tuple[int, str, list[tuple[float, float]]]] = []
+    for ent in msp:
+        et = ent.dxftype()
+        if et not in {"LINE", "LWPOLYLINE", "ARC", "CIRCLE"}:
+            continue
+        lu = str(ent.dxf.layer).upper()
+        if lu == "DEFPOINTS" or any(tok in lu for tok in _SIMPLIFIED_EXCLUDED_TOKENS):
+            continue
+        pts: list[tuple[float, float]] = []
+        if et == "LINE":
+            pts = [(float(ent.dxf.start.x), float(ent.dxf.start.y)), (float(ent.dxf.end.x), float(ent.dxf.end.y))]
+        elif et == "LWPOLYLINE":
+            raw = [(float(p[0]), float(p[1])) for p in ent.get_points("xy")]
+            if raw:
+                pts = raw + ([raw[0]] if ent.closed and len(raw) >= 3 else [])
+        elif et == "ARC":
+            cx, cy = float(ent.dxf.center.x), float(ent.dxf.center.y)
+            r = float(ent.dxf.radius)
+            a0 = float(ent.dxf.start_angle)
+            a1 = float(ent.dxf.end_angle)
+            span = (a1 - a0) % 360.0 or 360.0
+            steps = 6
+            pts = [
+                (
+                    cx + r * math.cos(math.radians(a0 + span * k / steps)),
+                    cy + r * math.sin(math.radians(a0 + span * k / steps)),
+                )
+                for k in range(steps + 1)
+            ]
+        elif et == "CIRCLE":
+            cx, cy = float(ent.dxf.center.x), float(ent.dxf.center.y)
+            r = float(ent.dxf.radius)
+            pts = [
+                (cx + r * math.cos(math.radians(30 * k)), cy + r * math.sin(math.radians(30 * k)))
+                for k in range(13)
+            ]
+        if len(pts) < 2:
+            continue
+        collected.append((_priority(lu), _color_for_layer(lu), pts))
+
+    collected.sort(key=lambda item: item[0])
+    for _, col, pts in collected[:max_primitives]:
+        for x, y in pts:
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
+        segs.append((col, pts))
+
+    if not segs or not math.isfinite(min_x):
+        return "0 0 100 100", ""
+
+    w = max(1.0, max_x - min_x)
+    h = max(1.0, max_y - min_y)
+    pad = 0.04 * max(w, h)
+    # Normalize into 700x560 canvas (flip Y for CAD -> SVG upright orientation)
+    sx = 680.0 / (w + 2 * pad)
+    sy = 540.0 / (h + 2 * pad)
+    sc = min(sx, sy)
+
+    def _map(x: float, y: float) -> tuple[float, float]:
+        mx = 10.0 + (x - min_x + pad) * sc
+        my = 550.0 - (y - min_y + pad) * sc
+        return mx, my
+
+    by_color: dict[str, list[str]] = {}
+    for col, pts in segs:
+        cmds: list[str] = []
+        for idx, (x, y) in enumerate(pts):
+            mx, my = _map(x, y)
+            cmds.append(f"{'M' if idx == 0 else 'L'}{mx:.1f},{my:.1f}")
+        by_color.setdefault(col, []).append("".join(cmds))
+
+    paths = [
+        f'<path d="{" ".join(ds)}" fill="none" stroke="{col}" stroke-width="1.2" stroke-opacity="0.9"/>'
+        for col, ds in by_color.items()
+    ]
+    return "0 0 700 560", "\n".join(paths)
+
 
 TRADE_COLORS: dict[str, str] = {
     "wall": "#E53935",
@@ -148,11 +275,6 @@ def _extract_svg_viewbox_and_body(svg_text: str) -> tuple[str, str]:
 def _render_dxf_svg(dxf_path: Path, boq: BOQEstimate, inventory: RawCADInventory | None) -> str:
     doc = ezdxf.readfile(str(dxf_path))
     msp = doc.modelspace()
-    backend = SVGBackend()
-    Frontend(RenderContext(doc), backend).draw_layout(msp, finalize=True)
-    page = layout.Page(297, 210, layout.Units.mm, margins=layout.Margins.all(10))
-    svg_text = backend.get_string(page)
-    inner_vb, inner_body = _extract_svg_viewbox_and_body(svg_text)
 
     max_badges = min(len(boq.items), 20)
     est_panel_h = (34 + max_badges * 22 + 12 if max_badges > 0 else 68) + 34 + 5 * 18 + 28
@@ -160,24 +282,56 @@ def _render_dxf_svg(dxf_path: Path, boq: BOQEstimate, inventory: RawCADInventory
     overlay_group = _build_badge_and_legend_group(boq=boq, inventory=inventory, panel_x=746.0, panel_w=300.0)
     title = html.escape(dxf_path.name)
 
-    if inner_body:
+    def _wrap(inner_vb: str, inner_body: str, note: str = "") -> str:
+        note_tag = f" [{html.escape(note)}]" if note else ""
         return (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 {canvas_h}" width="1060" height="{canvas_h}">\n'
             f'<rect width="1060" height="{canvas_h}" fill="#0F172A"/>\n'
             f'<rect x="14" y="14" width="718" height="{canvas_h - 28}" rx="6" fill="#101B29" stroke="#2E4C6F" stroke-width="1.4"/>\n'
-            f'<text x="26" y="34" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#7DD3FC">DXF Plan: {title}</text>\n'
+            f'<text x="26" y="34" font-family="Segoe UI, Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#7DD3FC">DXF Plan: {title}{note_tag}</text>\n'
             f'<svg x="22" y="42" width="702" height="{canvas_h - 64}" viewBox="{inner_vb}" preserveAspectRatio="xMidYMid meet">\n'
             f"{inner_body}\n"
             "</svg>\n"
             f"{overlay_group}\n"
             "</svg>\n"
         )
-    return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 {canvas_h}" width="1060" height="{canvas_h}">\n'
-        f'<rect width="1060" height="{canvas_h}" fill="#0F172A"/>\n'
-        f"{overlay_group}\n"
-        "</svg>\n"
+
+    # Stage 1: Full ezdxf SVGBackend render for compact drawings.
+    backend = SVGBackend()
+    Frontend(RenderContext(doc), backend).draw_layout(msp, finalize=True)
+    page = layout.Page(297, 210, layout.Units.mm, margins=layout.Margins.all(10))
+    svg_text = backend.get_string(page)
+    inner_vb, inner_body = _extract_svg_viewbox_and_body(svg_text)
+
+    if inner_body:
+        full_svg = _wrap(inner_vb, inner_body)
+        if len(full_svg.encode("utf-8")) <= MAX_SVG_BYTES:
+            return full_svg
+        compacted = _compact_svg_numbers(full_svg)
+        if len(compacted.encode("utf-8")) <= MAX_SVG_BYTES:
+            return compacted
+
+    # Stage 2: Compact trade-priority wireframe (<= 600 primitives, 1-decimal coords).
+    for cap in (600, 300, 120):
+        wf_vb, wf_body = _build_wireframe_svg(msp, max_primitives=cap)
+        if wf_body:
+            wf_svg = _compact_svg_numbers(_wrap(wf_vb, wf_body, note="SVG_SIMPLIFIED"))
+            if len(wf_svg.encode("utf-8")) <= MAX_SVG_BYTES:
+                logger.info(
+                    "SVG_SIMPLIFIED: %s reduced to %d bytes (cap=%d)",
+                    dxf_path.name,
+                    len(wf_svg.encode("utf-8")),
+                    cap,
+                )
+                return wf_svg
+
+    # Stage 3: Minimal schematic box fallback guaranteed <= MAX_SVG_BYTES.
+    fallback_body = (
+        '<rect x="40" y="40" width="620" height="480" rx="4" fill="none" stroke="#38BDF8" stroke-width="2" stroke-dasharray="6 4"/>'
+        '<text x="350" y="280" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="14" fill="#94A3B8">'
+        'Simplified CAD Bounding Box (SVG_SIMPLIFIED)</text>'
     )
+    return _wrap("0 0 700 560", fallback_body, note="SVG_SIMPLIFIED")
 
 
 def _render_pdf_svg(pdf_path: Path, boq: BOQEstimate, inventory: RawCADInventory | None) -> str:

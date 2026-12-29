@@ -41,6 +41,7 @@ from rates_db import (
     get_all_rates,
     get_rate_book,
     init_rates_db,
+    list_provisional_rates,
     list_rate_books,
     search_rate_catalog_fts,
 )
@@ -661,6 +662,7 @@ async def search_rates_route(
     rate_book_id: str = Query(default=DEFAULT_RATE_BOOK_ID),
     category: str = Query(default=""),
     unit: str = Query(default=""),
+    include_provisional: bool = Query(default=False),
     limit: int = Query(default=8, ge=1, le=25),
 ) -> dict[str, Any]:
     if get_rate_book(rate_book_id) is None:
@@ -688,9 +690,28 @@ async def search_rates_route(
             limit=limit,
             min_relevance=0.0,
         )
+    if include_provisional:
+        prov_rows = list_provisional_rates(unit=unit_clean, rate_book_id=rate_book_id)
+        if query_clean:
+            ql = query_clean.lower()
+            matched_prov = [
+                p
+                for p in prov_rows
+                if ql in p["rate_code"].lower()
+                or ql in p["description"].lower()
+                or ql in p.get("keywords", "").lower()
+                or ql in p["unit"].lower()
+            ]
+            prov_rows = matched_prov or prov_rows
+        existing_codes = {str(r.get("rate_code", "")).upper() for r in results}
+        for p in prov_rows:
+            if p["rate_code"].upper() not in existing_codes and len(results) < limit:
+                results.append(p)
+                existing_codes.add(p["rate_code"].upper())
     return {
         "rate_book_id": rate_book_id,
         "query": query_clean,
+        "include_provisional": include_provisional,
         "results": results,
     }
 

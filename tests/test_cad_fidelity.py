@@ -249,9 +249,9 @@ def test_tiled_ocr_slicing_dedupe_and_pdf_anchors(tmp_path: Path) -> None:
     assert fake_ocr.predict.call_count == 4
     assert lines == ["SCALE 1:50", "ZONE A 20 m2", "DOOR: 2 nos", "WALL: 84 m2", "WINDOW: 1 nos"]
 
-    # Anchor scale proposal from printed scale bar text
+    # Anchor scale proposal from printed scale bar text (locked C1: PDF-pt-to-meter = (0.0254/72)*N)
     anchors = intake_chain._detect_pdf_scale_anchors("PROJECT X | SCALE 1:50", [])
-    assert any(a.source == "pdf_scale_bar" and a.ratio_to_m == 0.05 for a in anchors)
+    assert any(a.source == "pdf_scale_bar" and a.ratio_to_m == 0.017639 for a in anchors)
 
 
 def test_zero_torch_import_on_dxf_intake() -> None:

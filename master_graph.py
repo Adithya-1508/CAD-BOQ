@@ -133,6 +133,8 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
     boq = BOQEstimate.model_validate(state["boq_draft"])
     decision = state.get("human_decision") or {}
     allow_override = decision.get("action") == "override_items"
+    allow_unit_override = bool(decision.get("allow_unit_override", True)) if allow_override else False
+    overridden_ids = list(state.get("overridden_element_ids") or []) if allow_override else []
     skip_audit = bool(state.get("skip_llm_audit", False))
     rate_book_id = state.get("rate_book_id") or boq.rate_book_id or DEFAULT_RATE_BOOK_ID
     unresolved = state.get("unresolved_elements") or []
@@ -142,6 +144,8 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
         boq,
         run_llm_audit=not skip_audit,
         allow_rate_override=allow_override,
+        allow_unit_override=allow_unit_override,
+        overridden_element_ids=overridden_ids,
         rate_book_id=rate_book_id,
         unresolved_elements=unresolved,
         enable_wastage=bool(state.get("enable_wastage", False)),
@@ -218,8 +222,17 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
             return updates
         prev_items = {it["element_id"]: it for it in (state.get("boq_draft") or {}).get("items", [])}
         corr_entries: list[dict[str, Any]] = []
+        overridden_ids: list[str] = []
         for new_it in decision.override_boq.items:
             old_it = prev_items.get(new_it.element_id)
+            qty_changed = old_it is not None and abs(float(old_it.get("quantity", 0.0)) - new_it.quantity) > 1e-3
+            if (
+                old_it is None
+                or old_it.get("rate_code") != new_it.rate_code
+                or old_it.get("unit") != new_it.unit
+                or qty_changed
+            ):
+                overridden_ids.append(new_it.element_id)
             if old_it is None or old_it.get("rate_code") != new_it.rate_code or old_it.get("unit") != new_it.unit:
                 corr_entries.append(
                     {
@@ -240,6 +253,7 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
                 client_id=client_id,
             )
         updates["boq_draft"] = decision.override_boq.model_dump()
+        updates["overridden_element_ids"] = sorted(set(overridden_ids))
         updates["validation_errors"] = []
         updates["repair_target_item_nos"] = []
         updates["unresolved_elements"] = []

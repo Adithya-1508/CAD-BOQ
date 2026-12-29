@@ -245,6 +245,7 @@ export class HitlDrawer {
         };
         this.selections[elId] = {
           rateRow: null,
+          overrideQty: Number(srcEl.quantity || 1),
           saveAlias: false,
           layerPattern: srcEl.layer || "",
           srcEl,
@@ -258,10 +259,38 @@ export class HitlDrawer {
         );
 
         const chosenPill = makeEl("div", "selected-rate-pill hidden");
+        const unitWarnWrap = makeEl("div", "hidden");
+        const unitWarnText = makeEl("div", "field-meta", "");
+        const qtyLabel = makeEl("label", "field");
+        qtyLabel.appendChild(makeEl("span", "", "Override Qty (confirm for new unit)"));
+        const qtyInput = document.createElement("input");
+        qtyInput.type = "number";
+        qtyInput.step = "any";
+        qtyInput.min = "0.0001";
+        qtyInput.value = String(srcEl.quantity || 1);
+        qtyInput.addEventListener("input", () => {
+          const parsed = parseFloat(qtyInput.value);
+          if (isFinite(parsed) && parsed > 0) {
+            this.selections[elId].overrideQty = parsed;
+          }
+        });
+        qtyLabel.appendChild(qtyInput);
+        unitWarnWrap.appendChild(unitWarnText);
+        unitWarnWrap.appendChild(qtyLabel);
+
         const pickRate = (row) => {
           this.selections[elId].rateRow = row;
+          const unitChanged = Boolean(row.unit && srcEl.unit && row.unit !== srcEl.unit);
           chosenPill.textContent = `Selected: ${row.rate_code} — ₹${Number(row.unit_rate).toFixed(2)}/${row.unit}`;
           chosenPill.classList.remove("hidden");
+          if (unitChanged) {
+            unitWarnText.textContent = `Unit override: ${srcEl.unit} → ${row.unit}. Confirm quantity below before resuming.`;
+            unitWarnWrap.classList.remove("hidden");
+          } else {
+            this.selections[elId].overrideQty = Number(srcEl.quantity || 1);
+            qtyInput.value = String(srcEl.quantity || 1);
+            unitWarnWrap.classList.add("hidden");
+          }
         };
 
         // Top-3 catalog_miss_hints with explicit unit labels
@@ -294,7 +323,8 @@ export class HitlDrawer {
           const params = new URLSearchParams({
             q,
             rate_book_id: rateBookId,
-            limit: "8",
+            include_provisional: "true",
+            limit: "10",
           });
           try {
             const resp = await fetch(`/rates/search?${params.toString()}`);
@@ -326,6 +356,7 @@ export class HitlDrawer {
         searchIn.addEventListener("input", runSearch);
         searchIn.addEventListener("focus", runSearch);
         box.appendChild(chosenPill);
+        box.appendChild(unitWarnWrap);
 
         // Save firm layer alias checkbox
         const aliasLbl = makeEl("label", "toggle");
@@ -373,6 +404,7 @@ export class HitlDrawer {
         await this._submitResume(
           {
             action: "override_items",
+            allow_unit_override: true,
             reviewer: reviewerInput.value.trim() || "local-operator",
             notes: notesInput.value.trim() || "Resolved CATALOG_MISS_REVIEW via Workbench UI",
             override_boq: overrideBoq,
@@ -441,7 +473,7 @@ export class HitlDrawer {
 
     for (const [elId, sel] of Object.entries(this.selections)) {
       if (!sel.rateRow) continue;
-      const qty = Number(sel.srcEl.quantity || 1);
+      const qty = Number(sel.overrideQty || sel.srcEl.quantity || 1);
       const wPct = wastageOn ? Number(sel.rateRow.wastage_pct || 0) : 0;
       const wQty = round4((qty * wPct) / 100);
       const billable = round4(qty + wQty);

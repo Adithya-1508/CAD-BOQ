@@ -25,7 +25,9 @@ LINE_TOLERANCE = 0.01
 TOTAL_TOLERANCE = 0.05
 QTY_TOLERANCE = 1e-3
 AUDIT_BATCH_SIZE = 20
-NON_RETRYABLE_ERROR_CODES = frozenset({"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW", "CURRENCY_MISMATCH"})
+NON_RETRYABLE_ERROR_CODES = frozenset(
+    {"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW", "CURRENCY_MISMATCH", "NO_ELEMENTS_REVIEW"}
+)
 
 
 def _q2(val: Decimal) -> float:
@@ -41,6 +43,8 @@ def run_deterministic_validation(
     boq: BOQEstimate,
     *,
     allow_rate_override: bool = False,
+    allow_unit_override: bool = False,
+    overridden_element_ids: list[str] | None = None,
     rate_book_id: str | None = None,
     unresolved_elements: list[str] | None = None,
     enable_wastage: bool | None = None,
@@ -50,6 +54,7 @@ def run_deterministic_validation(
     rb_id = rate_book_id or boq.rate_book_id or DEFAULT_RATE_BOOK_ID
     book = get_rate_book(rb_id)
     unresolved_set = set(unresolved_elements or [])
+    override_set = set(overridden_element_ids or [])
 
     # Currency match check against active rate book (C1: no silent relabeling).
     if book is not None and boq.currency.strip().upper() != str(book["currency"]).strip().upper():
@@ -111,6 +116,28 @@ def run_deterministic_validation(
                 ),
             )
         )
+
+    # Locked C4: Fail-fast escalation for zero-geometry cover-sheet DXFs (keeps SCALE_UNKNOWN_REVIEW
+    # intact when units_detected == 'unknown', e.g., adv_04_conflicting_scale.dxf).
+    if (
+        not inventory.elements
+        and inventory.units_detected != "unknown"
+        and (
+            inventory.drawing_type == "dxf"
+            or any("NO_ARCHITECTURAL_ELEMENTS" in w for w in inventory.warnings)
+        )
+    ):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="NO_ELEMENTS_REVIEW",
+                message=(
+                    "Drawing contains zero billable architectural elements (cover/annotation-only sheet); "
+                    "human review required."
+                ),
+            )
+        )
+        return False, issues, 0.0, 0.0
 
     if inventory.elements and not boq.items and not unresolved_set:
         issues.append(
@@ -229,8 +256,10 @@ def run_deterministic_validation(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
 
-        # 2. Rate database integrity scoped to active rate_book_id
-        db_row = get_rate_by_code(item.rate_code, rate_book_id=rb_id)
+        # 2. Rate database integrity scoped to active rate_book_id (provisional allowed only on HITL overrides)
+        db_row = get_rate_by_code(
+            item.rate_code, rate_book_id=rb_id, include_provisional=allow_rate_override
+        )
         if db_row is None:
             issues.append(
                 ValidationIssue(
@@ -331,7 +360,12 @@ def run_deterministic_validation(
                     )
 
         # 3. Direct element alignment: unit, category, and quantity vs RawCADInventory
-        if item.parent_element_id is None and src_el is not None:
+        # (Relaxed strictly for element_ids explicitly approved with allow_unit_override=True;
+        # db_row["unit"] == item.unit, math, fabricated ID, dedup, and currency remain STRICT.)
+        is_unit_overridden = bool(
+            allow_rate_override and allow_unit_override and item.element_id in override_set
+        )
+        if item.parent_element_id is None and src_el is not None and not is_unit_overridden:
             if src_el.unit != item.unit:
                 issues.append(
                     ValidationIssue(
@@ -728,6 +762,8 @@ def validate_boq(
     *,
     run_llm_audit: bool = True,
     allow_rate_override: bool = False,
+    allow_unit_override: bool = False,
+    overridden_element_ids: list[str] | None = None,
     rate_book_id: str | None = None,
     unresolved_elements: list[str] | None = None,
     enable_wastage: bool | None = None,
@@ -737,6 +773,8 @@ def validate_boq(
         inventory,
         boq,
         allow_rate_override=allow_rate_override,
+        allow_unit_override=allow_unit_override,
+        overridden_element_ids=overridden_element_ids,
         rate_book_id=rate_book_id,
         unresolved_elements=unresolved_elements,
         enable_wastage=enable_wastage,

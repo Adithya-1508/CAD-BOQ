@@ -1072,8 +1072,8 @@ def run_boq_estimator(
     effective_currency = currency or book["currency"]
     prior_errors = validation_errors or []
 
-    # Fast-path escalation for unscaled/ambiguous drafts (no wasted Deep Agent spins).
-    if inventory.units_detected == "unknown":
+    # Fast-path escalation for unscaled/ambiguous or empty drafts (no wasted Deep Agent spins).
+    if inventory.units_detected == "unknown" or not inventory.elements:
         boq, unresolved, hints = compute_boq_from_selections(
             [],
             inventory,
@@ -1084,9 +1084,14 @@ def run_boq_estimator(
             enable_wastage=enable_wastage,
             partition_count=1,
         )
+        todo_msg = (
+            "Escalate unscaled blueprint to human approval"
+            if inventory.units_detected == "unknown"
+            else "Escalate empty/cover-sheet DXF to human approval"
+        )
         return {
             "boq_draft": boq.model_dump(),
-            "agent_todos": [{"content": "Escalate unscaled blueprint to human approval", "status": "completed"}],
+            "agent_todos": [{"content": todo_msg, "status": "completed"}],
             "virtual_fs_snapshot": ["/workspace/batch_inventory.json"],
             "agent_mode": "edge_case_fast_path",
             "agent_fallback_used": False,
@@ -1098,7 +1103,7 @@ def run_boq_estimator(
             "selection_draft": {"selections": []},
         }
 
-    # --- Diff-Only Retry Path ---
+    # --- Diff-Only Retry Path (Partitioned at partition_max_items to protect num_ctx=4096) ---
     if prior_errors and existing_boq is not None and repair_item_nos:
         prev = (
             existing_boq
@@ -1108,52 +1113,99 @@ def run_boq_estimator(
         target_set = set(repair_item_nos)
         inv_by_id = {el.element_id: el for el in inventory.elements}
         failing_elements: list[ExtractedElement] = []
+        el_item_nos: dict[str, set[int]] = {}
         seen_el: set[str] = set()
         for it in prev.items:
             if it.item_no in target_set:
                 lookup_id = it.parent_element_id or it.element_id
+                el_item_nos.setdefault(lookup_id, set()).add(it.item_no)
                 if lookup_id not in seen_el and lookup_id in inv_by_id:
                     seen_el.add(lookup_id)
                     failing_elements.append(inv_by_id[lookup_id])
 
-        part_id = f"REPAIR-R{retry_count}"
-        raw_out = _invoke_deep_agent_for_selections(
-            partition_id=part_id,
-            elements=failing_elements,
-            rate_book_id=rate_book_id,
-            project_name=project_name,
-            prior_errors=prior_errors,
-            retry_count=retry_count,
-        )
-        repaired_sels, todos, vfs_keys, mode, telemetry = _normalize_agent_outcome(raw_out, part_id)
-        patched_boq, unresolved, hints = patch_boq_items(
-            prev,
-            inventory,
-            repaired_sels,
-            repair_item_nos,
-            rate_book_id=rate_book_id,
-            enable_wastage=enable_wastage,
-        )
-        return {
-            "boq_draft": patched_boq.model_dump(),
-            "agent_todos": todos,
-            "virtual_fs_snapshot": vfs_keys,
-            "agent_mode": f"diff_repair:{mode}",
-            "agent_fallback_used": bool(telemetry["fallback_used"]),
-            "agent_steps": int(telemetry["agent_steps"]),
-            "partition_telemetry": [telemetry],
-            "partitions": [
+        chunk_sz = max(1, int(partition_max_items))
+        chunks = [
+            failing_elements[i : i + chunk_sz]
+            for i in range(0, len(failing_elements), chunk_sz)
+        ] or [[]]
+        single_chunk = len(chunks) == 1
+
+        all_repaired_sels: list[BOQLineSelection] = []
+        all_todos: list[dict[str, Any]] = []
+        all_vfs_keys: list[str] = []
+        repair_telemetry: list[dict[str, Any]] = []
+        repair_partitions: list[dict[str, Any]] = []
+        modes: list[str] = []
+        any_fallback = False
+        total_steps = 0
+
+        for idx, chunk in enumerate(chunks, start=1):
+            part_id = f"REPAIR-R{retry_count}" if single_chunk else f"REPAIR-R{retry_count}-P{idx:02d}"
+            chunk_ids = {e.element_id for e in chunk}
+            chunk_item_tokens = {
+                f"item {ino}"
+                for eid in chunk_ids
+                for ino in el_item_nos.get(eid, set())
+            }
+            if single_chunk:
+                chunk_errors = prior_errors
+            else:
+                chunk_errors = [
+                    err
+                    for err in prior_errors
+                    if any(eid in err for eid in chunk_ids)
+                    or any(tok in err.lower() for tok in chunk_item_tokens)
+                ]
+                if not chunk_errors:
+                    chunk_errors = prior_errors[:8]
+
+            raw_out = _invoke_deep_agent_for_selections(
+                partition_id=part_id,
+                elements=chunk,
+                rate_book_id=rate_book_id,
+                project_name=project_name,
+                prior_errors=chunk_errors,
+                retry_count=retry_count,
+            )
+            c_sels, c_todos, c_vfs, c_mode, c_tel = _normalize_agent_outcome(raw_out, part_id)
+            all_repaired_sels.extend(c_sels)
+            all_todos.extend(c_todos)
+            all_vfs_keys.extend(c_vfs)
+            modes.append(c_mode)
+            repair_telemetry.append(c_tel)
+            any_fallback = any_fallback or bool(c_tel["fallback_used"])
+            total_steps += int(c_tel["agent_steps"])
+            repair_partitions.append(
                 BOQPartition(
                     partition_id=part_id,
                     trade="mixed",
                     zone="DIFF",
-                    element_ids=[e.element_id for e in failing_elements],
-                    element_count=len(failing_elements),
+                    element_ids=[e.element_id for e in chunk],
+                    element_count=len(chunk),
                 ).model_dump()
-            ],
+            )
+
+        patched_boq, unresolved, hints = patch_boq_items(
+            prev,
+            inventory,
+            all_repaired_sels,
+            repair_item_nos,
+            rate_book_id=rate_book_id,
+            enable_wastage=enable_wastage,
+        )
+        dedup_vfs = sorted(set(all_vfs_keys))
+        return {
+            "boq_draft": patched_boq.model_dump(),
+            "agent_todos": all_todos,
+            "virtual_fs_snapshot": dedup_vfs,
+            "agent_mode": f"diff_repair:{modes[0]}" if single_chunk else f"diff_repair:chunked({len(chunks)})",
+            "agent_fallback_used": any_fallback,
+            "agent_steps": total_steps,
+            "partition_telemetry": repair_telemetry,
+            "partitions": repair_partitions,
             "unresolved_elements": unresolved,
             "catalog_miss_hints": hints,
-            "selection_draft": {"selections": [s.model_dump() for s in repaired_sels]},
+            "selection_draft": {"selections": [s.model_dump() for s in all_repaired_sels]},
         }
 
     # --- Full Sequential Map-Reduce Partition Path ---

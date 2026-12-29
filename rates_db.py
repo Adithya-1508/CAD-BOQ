@@ -83,6 +83,59 @@ SEED_RATE_BOOKS: list[dict[str, Any]] = [
     },
 ]
 
+# Locked C3 (Option A2): Isolated provisional allowance rates for HITL overrides only.
+# Never inserted into material_rates_v2 / material_rates_fts, keeping IN-BASE-2026 at 27 baseline rows.
+SEED_PROVISIONAL_RATES: list[dict[str, Any]] = [
+    {
+        "rate_code": "PROV-MISC-NOS",
+        "category": "other",
+        "subtype": "provisional_allowance_nos",
+        "description": "Provisional allowance per item (operator-verified count)",
+        "keywords": "provisional allowance misc item count nos",
+        "unit": "nos",
+        "unit_rate": 1500.00,
+        "wastage_pct": 0.0,
+        "gst_pct": 18.0,
+        "currency": "INR",
+    },
+    {
+        "rate_code": "PROV-MISC-M",
+        "category": "other",
+        "subtype": "provisional_allowance_m",
+        "description": "Provisional allowance per running metre",
+        "keywords": "provisional allowance misc linear meter m",
+        "unit": "m",
+        "unit_rate": 450.00,
+        "wastage_pct": 0.0,
+        "gst_pct": 18.0,
+        "currency": "INR",
+    },
+    {
+        "rate_code": "PROV-MISC-M2",
+        "category": "other",
+        "subtype": "provisional_allowance_m2",
+        "description": "Provisional allowance per square metre",
+        "keywords": "provisional allowance misc area m2 sqm",
+        "unit": "m2",
+        "unit_rate": 650.00,
+        "wastage_pct": 0.0,
+        "gst_pct": 18.0,
+        "currency": "INR",
+    },
+    {
+        "rate_code": "PROV-MISC-M3",
+        "category": "other",
+        "subtype": "provisional_allowance_m3",
+        "description": "Provisional allowance per cubic metre",
+        "keywords": "provisional allowance misc volume m3 cum",
+        "unit": "m3",
+        "unit_rate": 4500.00,
+        "wastage_pct": 0.0,
+        "gst_pct": 18.0,
+        "currency": "INR",
+    },
+]
+
 # Original 25 baseline INR rates preserved EXACTLY for 0.00% regression on case_01/case_02,
 # plus 2 assembly component rates (WALL-BRK-115, PLS-INT-12MM) for ASM-WALL-BRK-115.
 SEED_RATES: list[dict[str, Any]] = [
@@ -619,6 +672,23 @@ def _ensure_schema_and_migrate(conn: sqlite3.Connection) -> None:
         """
     )
 
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS provisional_rates (
+            rate_code    TEXT PRIMARY KEY,
+            category     TEXT NOT NULL,
+            subtype      TEXT NOT NULL,
+            description  TEXT NOT NULL,
+            keywords     TEXT NOT NULL DEFAULT '',
+            unit         TEXT NOT NULL CHECK (unit IN ('m', 'm2', 'm3', 'nos', 'ls')),
+            unit_rate    REAL NOT NULL CHECK (unit_rate >= 0),
+            wastage_pct  REAL NOT NULL DEFAULT 0.0,
+            gst_pct      REAL NOT NULL DEFAULT 18.0,
+            currency     TEXT NOT NULL DEFAULT 'INR'
+        )
+        """
+    )
+
     # Upgrade legacy physical `material_rates` table into a backward-compatible VIEW over IN-BASE-2026.
     obj = conn.execute(
         "SELECT type FROM sqlite_master WHERE name='material_rates'"
@@ -815,6 +885,38 @@ def init_rates_db(
                         ),
                     )
 
+        # Seed isolated provisional_rates table (Option A2 — never mixed into material_rates_v2 / FTS).
+        for prow in SEED_PROVISIONAL_RATES:
+            conn.execute(
+                """
+                INSERT INTO provisional_rates
+                    (rate_code, category, subtype, description, keywords, unit, unit_rate, wastage_pct, gst_pct, currency)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rate_code) DO UPDATE SET
+                    category=excluded.category,
+                    subtype=excluded.subtype,
+                    description=excluded.description,
+                    keywords=excluded.keywords,
+                    unit=excluded.unit,
+                    unit_rate=excluded.unit_rate,
+                    wastage_pct=excluded.wastage_pct,
+                    gst_pct=excluded.gst_pct,
+                    currency=excluded.currency
+                """,
+                (
+                    prow["rate_code"],
+                    prow["category"],
+                    prow["subtype"],
+                    prow["description"],
+                    prow["keywords"],
+                    prow["unit"],
+                    float(prow["unit_rate"]),
+                    float(prow["wastage_pct"]),
+                    float(prow["gst_pct"]),
+                    prow["currency"],
+                ),
+            )
+
         # Ensure FTS index matches content table cleanly on every migration/seed.
         conn.execute("INSERT INTO material_rates_fts(material_rates_fts) VALUES('rebuild')")
         conn.execute(
@@ -917,11 +1019,61 @@ def get_all_rates(
     return [dict(r) for r in rows]
 
 
+def list_provisional_rates(
+    *,
+    unit: str | None = None,
+    db_path: Path | str | None = None,
+    rate_book_id: str = DEFAULT_RATE_BOOK_ID,
+) -> list[dict[str, Any]]:
+    """Return unit-compatible provisional allowance rates (HITL overrides only, isolated from IN-BASE-2026)."""
+    rows: list[dict[str, Any]] = []
+    try:
+        with _connect(db_path) as conn:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provisional_rates'"
+            ).fetchone()
+            if has_tbl is not None:
+                if unit:
+                    db_rows = conn.execute(
+                        "SELECT * FROM provisional_rates WHERE LOWER(unit) = LOWER(?) ORDER BY rate_code",
+                        (unit.strip(),),
+                    ).fetchall()
+                else:
+                    db_rows = conn.execute(
+                        "SELECT * FROM provisional_rates ORDER BY rate_code"
+                    ).fetchall()
+                rows = [dict(r) for r in db_rows]
+    except sqlite3.Error:
+        rows = []
+
+    if not rows:
+        rows = [
+            dict(r)
+            for r in SEED_PROVISIONAL_RATES
+            if (not unit or r["unit"].lower() == unit.strip().lower())
+        ]
+    return [{**r, "rate_book_id": rate_book_id, "is_provisional": True} for r in rows]
+
+
+def get_provisional_rate_by_code(
+    rate_code: str,
+    db_path: Path | str | None = None,
+    *,
+    rate_book_id: str = DEFAULT_RATE_BOOK_ID,
+) -> dict[str, Any] | None:
+    target = rate_code.strip().upper()
+    for row in list_provisional_rates(db_path=db_path, rate_book_id=rate_book_id):
+        if row["rate_code"].upper() == target:
+            return row
+    return None
+
+
 def get_rate_by_code(
     rate_code: str,
     db_path: Path | str | None = None,
     *,
     rate_book_id: str = DEFAULT_RATE_BOOK_ID,
+    include_provisional: bool = False,
 ) -> dict[str, Any] | None:
     with _connect(db_path) as conn:
         row = conn.execute(
@@ -933,7 +1085,11 @@ def get_rate_by_code(
             """,
             (rate_book_id, rate_code.strip()),
         ).fetchone()
-    return dict(row) if row else None
+    if row:
+        return dict(row)
+    if include_provisional:
+        return get_provisional_rate_by_code(rate_code, db_path=db_path, rate_book_id=rate_book_id)
+    return None
 
 
 def get_assembly(
