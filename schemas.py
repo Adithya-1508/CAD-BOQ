@@ -394,18 +394,24 @@ class HumanDecision(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["approve", "override_items", "reestimate", "reject"]
+    action: Literal["approve", "override_items", "reestimate", "reject", "confirm_scale"]
     reviewer: str = Field(default="local-operator")
     notes: str = Field(default="")
     override_boq: BOQEstimate | None = None
     layer_aliases: list[LayerAlias] = Field(default_factory=list)
     # Feature 008 additive: allow HITL override_items to change element unit/category/qty
     allow_unit_override: bool = Field(default=True)
+    # Real-world HITL upgrades: explicit scale/unit confirmation & non-billable exclusions
+    custom_scale_factor: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    unit_override: Literal["mm", "cm", "m", "ft", "in"] | None = None
+    excluded_element_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_override_payload(self) -> "HumanDecision":
         if self.action == "override_items" and self.override_boq is None:
             raise ValueError("override_boq is required when action='override_items'.")
+        if self.action == "confirm_scale" and self.custom_scale_factor is None and self.unit_override is None:
+            raise ValueError("custom_scale_factor or unit_override is required when action='confirm_scale'.")
         return self
 
 
@@ -494,6 +500,7 @@ class BOQWorkflowState(TypedDict, total=False):
     requires_human_approval: bool
     human_decision: dict[str, Any] | None
     overridden_element_ids: list[str]
+    excluded_element_ids: list[str]
     # Feature 010 additive override isolation & bridge substitution tracking
     override_validation_pending: bool
     validated_with_override: bool

@@ -44,6 +44,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             project_name TEXT NOT NULL DEFAULT '',
             grand_total  REAL,
             status       TEXT NOT NULL CHECK (status IN ('queued', 'running', 'interrupted', 'completed', 'failed')),
+            final_status TEXT,
             file_path    TEXT NOT NULL DEFAULT '',
             file_sha256  TEXT,
             rate_book_id TEXT NOT NULL DEFAULT 'IN-BASE-2026',
@@ -64,6 +65,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE jobs ADD COLUMN project_name TEXT NOT NULL DEFAULT ''")
     if "grand_total" not in existing_job_cols:
         conn.execute("ALTER TABLE jobs ADD COLUMN grand_total REAL")
+    if "final_status" not in existing_job_cols:
+        conn.execute("ALTER TABLE jobs ADD COLUMN final_status TEXT")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS run_cache (
@@ -158,7 +161,7 @@ def _connect(db_path: Path | str | None = None) -> Iterator[sqlite3.Connection]:
             _init_schema(conn)
         else:
             job_cols = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
-            if "project_name" not in job_cols or "grand_total" not in job_cols:
+            if "project_name" not in job_cols or "grand_total" not in job_cols or "final_status" not in job_cols:
                 _init_schema(conn)
         yield conn
     finally:
@@ -291,6 +294,7 @@ def upsert_job(
     rate_book_id: str = "IN-BASE-2026",
     project_name: str = "",
     grand_total: float | None = None,
+    final_status: str | None = None,
     cache_hit: bool = False,
     next_nodes: list[str] | None = None,
     error: str | None = None,
@@ -304,12 +308,16 @@ def upsert_job(
         conn.execute(
             """
             INSERT INTO jobs
-                (job_id, thread_id, client_id, project_name, grand_total, status, file_path, file_sha256,
+                (job_id, thread_id, client_id, project_name, grand_total, status, final_status, file_path, file_sha256,
                  rate_book_id, cache_hit, next_nodes, error, artifacts,
                  created_at, started_at, finished_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(job_id) DO UPDATE SET
                 status=excluded.status,
+                final_status=CASE
+                    WHEN excluded.status IN ('queued', 'running', 'interrupted') THEN NULL
+                    ELSE COALESCE(excluded.final_status, jobs.final_status)
+                END,
                 project_name=CASE WHEN excluded.project_name != '' THEN excluded.project_name ELSE jobs.project_name END,
                 grand_total=COALESCE(excluded.grand_total, jobs.grand_total),
                 file_path=CASE WHEN excluded.file_path != '' THEN excluded.file_path ELSE jobs.file_path END,
@@ -331,6 +339,7 @@ def upsert_job(
                 project_name,
                 (float(grand_total) if grand_total is not None else None),
                 status,
+                final_status,
                 file_path,
                 file_sha256,
                 rate_book_id,
@@ -354,6 +363,7 @@ def _hydrate_job_row(row: sqlite3.Row) -> dict[str, Any]:
     d["filename"] = Path(d.get("file_path") or "").name if d.get("file_path") else ""
     d.setdefault("project_name", "")
     d.setdefault("grand_total", None)
+    d.setdefault("final_status", None)
     return d
 
 

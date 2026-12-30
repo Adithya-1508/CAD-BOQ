@@ -428,6 +428,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
                 project_name=req.project_name or str(saved_json.get("project_name") or ""),
                 grand_total=boq_data.get("grand_total"),
                 status="completed",
+                final_status=saved_json.get("final_status", "approved"),
                 file_path=str(target),
                 file_sha256=file_sha,
                 rate_book_id=canonical_rb,
@@ -656,21 +657,33 @@ async def resume_boq(req: ResumeBOQRequest) -> dict[str, Any]:
 @app.get("/jobs")
 async def list_jobs_route(limit: int = Query(default=25, ge=1, le=100)) -> dict[str, Any]:
     rows = list_jobs(limit=limit)
-    summaries = [
-        {
-            "job_id": r["job_id"],
-            "thread_id": r["thread_id"],
-            "client_id": r.get("client_id", "default"),
-            "project_name": r.get("project_name", ""),
-            "filename": r.get("filename", ""),
-            "status": r["status"],
-            "rate_book_id": r.get("rate_book_id", DEFAULT_RATE_BOOK_ID),
-            "grand_total": r.get("grand_total"),
-            "cache_hit": bool(r.get("cache_hit", False)),
-            "created_at": r["created_at"],
-        }
-        for r in rows
-    ]
+    summaries: list[dict[str, Any]] = []
+    for r in rows:
+        fs = r.get("final_status")
+        if fs is None and r.get("status") == "completed":
+            json_art = (r.get("artifacts") or {}).get("json")
+            if json_art:
+                jp = Path(json_art)
+                if jp.exists():
+                    try:
+                        fs = json.loads(jp.read_text(encoding="utf-8")).get("final_status")
+                    except (OSError, json.JSONDecodeError):
+                        fs = None
+        summaries.append(
+            {
+                "job_id": r["job_id"],
+                "thread_id": r["thread_id"],
+                "client_id": r.get("client_id", "default"),
+                "project_name": r.get("project_name", ""),
+                "filename": r.get("filename", ""),
+                "status": r["status"],
+                "final_status": fs,
+                "rate_book_id": r.get("rate_book_id", DEFAULT_RATE_BOOK_ID),
+                "grand_total": r.get("grand_total"),
+                "cache_hit": bool(r.get("cache_hit", False)),
+                "created_at": r["created_at"],
+            }
+        )
     return {"jobs": summaries}
 
 

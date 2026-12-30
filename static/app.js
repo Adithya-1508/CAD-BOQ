@@ -1,5 +1,5 @@
-import { SvgOverlayViewer } from "/ui/svg_viewer.js?v=5.2";
-import { AliasModal, HitlDrawer } from "/ui/hitl_drawer.js?v=5.2";
+import { SvgOverlayViewer } from "/ui/svg_viewer.js?v=5.3";
+import { AliasModal, HitlDrawer } from "/ui/hitl_drawer.js?v=5.3";
 
 const inrFmt = new Intl.NumberFormat("en-IN", {
   style: "currency",
@@ -337,7 +337,7 @@ function renderJobsList() {
     const badges = makeEl("div", "badges");
     if (job.cache_hit) badges.appendChild(makeEl("span", "badge badge-cache", "CACHE HIT"));
     const stText = job.final_status === "approved_with_override"
-      ? "override"
+      ? "APPROVED WITH OVERRIDE"
       : (job.status === "completed" ? "approved" : job.status);
     const badgeKey = job.final_status === "approved_with_override"
       ? "approved_with_override"

@@ -65,12 +65,65 @@ IS1200_MIN_DEDUCTION_M2 = 0.5  # IS 1200: ignore openings < 0.5 m2; deduct >= 0.
 _OCR_WORKER_PATH = Path(__file__).resolve().parent / "ocr_worker.py"
 _LAST_OCR_WARNINGS: list[str] = []
 
-_EXCLUDED_GEOM_TOKENS = ("-PATT", "_PATT", "ANNO", "TTLB", "NPLT")
+_EXCLUDED_GEOM_TOKENS = ("-PATT", "_PATT", "ANNO", "TTLB", "NPLT", "HATCH")
 _WALL_LAYER_KEYWORDS = ("WALL", "PAREDE", "PAREDES", "MURO", "MUROS")
 _ROOM_LAYER_KEYWORDS = ("ROOM", "FLR", "FLOOR", "PISO", "PISOS", "APISO", "SUELO")
 _CEIL_LAYER_KEYWORDS = ("CEIL", "ATETO", "TETO", "TECHO", "FORRO")
 _DOOR_LAYER_KEYWORDS = ("DOOR", "ABERTURA", "ABERTURAS", "PUERTA", "PORTA")
 _WIN_LAYER_KEYWORDS = ("WIN", "GLAZ", "JANELA", "VENTANA")
+
+_NON_BILLABLE_ANNOTATION_LAYER_TOKENS = frozenset(
+    {
+        "DIM",
+        "DIMS",
+        "DIMENSION",
+        "DIMENSIONS",
+        "TEXT",
+        "TXT",
+        "HATCH",
+        "DEFPOINTS",
+        "TITLE",
+        "TTLB",
+        "BORDER",
+        "ANNO",
+        "ANOT",
+        "ANNOTATION",
+        "NPLT",
+        "GRID",
+        "NOTES",
+        "NOTE",
+        "LEVELARROWS",
+        "SYMBOL",
+        "PATT",
+    }
+)
+_NON_BILLABLE_FURNITURE_LAYER_TOKENS = frozenset(
+    {"FURN", "FURNITURE", "DECOR", "LANDSCAPE", "VEH", "VEHICLE"}
+)
+_NON_BILLABLE_BLOCK_TOKENS = frozenset(
+    {
+        "TITLE",
+        "BORDER",
+        "NOTES",
+        "NORTH",
+        "ARROW",
+        "SCALEBAR",
+        "BED",
+        "SOFA",
+        "CHAIR",
+        "TABLE",
+        "DINING",
+        "DESK",
+        "GYM",
+        "TREADMILL",
+        "HOB",
+        "CAR",
+        "TREE",
+        "PLANT",
+        "PERSON",
+        "LOGO",
+    }
+)
 
 
 def _is_excluded_geom_layer(layer_u: str) -> bool:
@@ -1271,6 +1324,9 @@ def _parse_dxf_cpu(
     budget_capped = False
     dropped_wall_entities: dict[str, int] = {}
     dropped_wall_layers: set[str] = set()
+    skipped_non_billable_inserts = 0
+    skipped_insert_layers: set[str] = set()
+    skipped_insert_samples: set[str] = set()
 
     def _process_polyline_geometry(
         pts: list[tuple[float, float]],
@@ -1514,10 +1570,19 @@ def _parse_dxf_cpu(
                         room_alias_provenance.append(h_prov)
 
         elif etype == "INSERT":
+            nonlocal skipped_non_billable_inserts
             bname = str(ent.dxf.name)
             bname_u = bname.upper()
             # Locked C5: skip internal AutoCAD dimension/hatch/table anonymous blocks.
             if bname_u.startswith(("*D", "*X", "*T")):
+                return
+            # Skip non-billable annotation/drafting-layer INSERTs (unless overridden by a firm alias).
+            layer_tokens = _tokenize_cad_name(layer)
+            if alias_hit is None and (layer_tokens & _NON_BILLABLE_ANNOTATION_LAYER_TOKENS):
+                skipped_non_billable_inserts += 1
+                skipped_insert_layers.add(layer)
+                if len(skipped_insert_samples) < 12:
+                    skipped_insert_samples.add(f"{bname}@{layer}")
                 return
             # Feature 006: Guard cycles and recursively expand composite/nested INSERT blocks via virtual_entities().
             if bname_u in visited_blocks:
@@ -1556,6 +1621,18 @@ def _parse_dxf_cpu(
                     alias_notes.append(wmsg)
             else:
                 cat, sub = _infer_block_meta(bname, layer)
+                if cat == "other":
+                    block_tokens = _tokenize_cad_name(bname)
+                    if (
+                        bname_u.startswith("*U")
+                        or (layer_tokens & _NON_BILLABLE_FURNITURE_LAYER_TOKENS)
+                        or (block_tokens & _NON_BILLABLE_BLOCK_TOKENS)
+                    ):
+                        skipped_non_billable_inserts += 1
+                        skipped_insert_layers.add(layer)
+                        if len(skipped_insert_samples) < 12:
+                            skipped_insert_samples.add(f"{bname}@{layer}")
+                        return
                 # Locked C5: aggregate unclassifiable anonymous * / A$C* blocks per layer.
                 if cat == "other" and (bname.startswith("*") or bname_u.startswith("A$C")):
                     sub = "anonymous_cad_block"
@@ -1673,6 +1750,12 @@ def _parse_dxf_cpu(
     if expanded_block_count:
         _add_hardening_warning(
             f"NESTED_BLOCKS_EXPANDED: recursively expanded {expanded_block_count} composite INSERT(s)."
+        )
+    if skipped_non_billable_inserts > 0:
+        _add_hardening_warning(
+            f"NON_BILLABLE_INSERTS_SKIPPED: skipped {skipped_non_billable_inserts} non-architectural "
+            f"annotation/drafting/furniture INSERT(s) across layer(s) {sorted(skipped_insert_layers)[:10]} "
+            f"(samples: {sorted(skipped_insert_samples)[:8]})."
         )
     if dropped_wall_entities:
         counts_str = ", ".join(f"{k}={v}" for k, v in sorted(dropped_wall_entities.items()))
@@ -2013,18 +2096,24 @@ def _parse_dxf_cpu(
 
 
 def _detect_pdf_units_strict(text: str) -> str:
-    """Detect explicit PDF/OCR linear metric/mm unit declarations (never area labels like '45 m2')."""
+    """Detect explicit PDF/OCR linear metric/mm/cm unit declarations (never area labels like '45 m2')."""
     if not text:
         return "unknown"
     text_u = text.upper()
     if any(tok in text_u for tok in ("UNKNOWN UNITS", "UNSCALED", "SCALE: MISSING", "UNITS: MISSING")):
         return "unknown"
     if re.search(
-        r"\b(?:UNITS?\s*[:=]?\s*(?:MM|MILLIMET(?:ER|RE)S?)|DIMENSIONS?\s+IN\s+(?:MM|MILLIMET(?:ER|RE)S?)|MILLIMET(?:ER|RE)S?)\b",
+        r"\b(?:UNITS?\s*[:=]?\s*(?:MM|MILLI[\s-]?MET(?:ER|RE)S?)|DIMENSIONS?\s+(?:&|AND\s+)?(?:LEVELS?\s+)?(?:ARE\s+)?IN\s+(?:MM|MILLI[\s-]?MET(?:ER|RE)S?)|MILLI[\s-]?MET(?:ER|RE)S?)\b",
         text,
         flags=re.IGNORECASE,
     ):
         return "mm"
+    if re.search(
+        r"\b(?:UNITS?\s*[:=]?\s*(?:CM|CENTI[\s-]?MET(?:ER|RE)S?)|DIMENSIONS?\s+(?:&|AND\s+)?(?:LEVELS?\s+)?(?:ARE\s+)?IN\s+(?:CM|CENTI[\s-]?MET(?:ER|RE)S?)|CENTI[\s-]?MET(?:ER|RE)S?)\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return "cm"
     if re.search(
         r"\b(?:UNITS?\s*[:=]?\s*(?:M|MET(?:ER|RE)S?)|DIMENSIONS?\s+IN\s+MET(?:ER|RE)S?)\b",
         text,
@@ -2034,23 +2123,162 @@ def _detect_pdf_units_strict(text: str) -> str:
     return "unknown"
 
 
+def _compact_pdf_text_for_llm(text: str, budget: int) -> str:
+    """Drop bare numeric/punctuation noise lines and collapse exact duplicates while preserving budget."""
+    if not text:
+        return ""
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for raw_ln in text.splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        if re.fullmatch(r"[|\-_:.,/\\]+", ln):
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", ln):
+            continue
+        if ln not in counts:
+            counts[ln] = 1
+            order.append(ln)
+        else:
+            counts[ln] += 1
+    out_lines: list[str] = []
+    for ln in order:
+        c = counts[ln]
+        out_lines.append(f"{ln} (x{c})" if c > 1 else ln)
+    return "\n".join(out_lines)[:budget]
+
+
+def rescale_raw_inventory(
+    inv: RawCADInventory,
+    *,
+    custom_scale_factor: float | None = None,
+    unit_override: str | None = None,
+    reviewer: str = "local-operator",
+) -> RawCADInventory:
+    """Deterministically rescale RawCADInventory quantities when a human confirms drawing scale/units."""
+    unit_map = {"mm": 0.001, "cm": 0.01, "m": 1.0, "ft": 0.3048, "in": 0.0254}
+    if custom_scale_factor is not None:
+        new_scale = float(custom_scale_factor)
+    elif unit_override is not None and unit_override in unit_map:
+        new_scale = unit_map[unit_override]
+    else:
+        raise ValueError("custom_scale_factor or valid unit_override is required.")
+    if not math.isfinite(new_scale) or new_scale <= 0:
+        raise ValueError(f"Scale factor must be a positive finite number, got {new_scale!r}.")
+
+    new_units = unit_override if unit_override in unit_map else _closest_unit_name(new_scale)[0]
+    old_scale = float(inv.scale_factor_to_m or 1.0)
+    if not math.isfinite(old_scale) or old_scale <= 0:
+        old_scale = 1.0
+    ratio = new_scale / old_scale
+
+    rescaled_elements: list[ExtractedElement] = []
+    for el in inv.elements:
+        updates: dict[str, Any] = {}
+        if el.unit == "m":
+            updates["quantity"] = max(0.01, round(el.quantity * ratio, 4))
+        elif el.unit == "m2":
+            is_linear_height_wall = el.category == "wall" and (
+                el.source == "dxf_vector"
+                or bool(re.search(r"L=\s*\d+(?:\.\d+)?m\s*x\s*H=", el.dimensions_note))
+            )
+            if is_linear_height_wall:
+                base_gross = el.gross_area_m2 if el.gross_area_m2 is not None else el.quantity
+                new_gross = max(0.01, round(base_gross * ratio, 2))
+                # Opening deductions were computed from metric opening defaults; keep in m2 and clamp.
+                ded = min(new_gross, round(el.opening_deduction_m2, 2))
+                new_net = round(max(0.0, new_gross - ded), 2)
+                updates["quantity"] = max(0.01, round(el.quantity * ratio, 2))
+                updates["gross_area_m2"] = new_gross
+                updates["opening_deduction_m2"] = ded
+                updates["net_area_m2"] = new_net
+                note = el.dimensions_note
+                if note:
+                    note = re.sub(
+                        r"L=(\d+(?:\.\d+)?)m",
+                        lambda m: f"L={float(m.group(1)) * ratio:.2f}m",
+                        note,
+                    )
+                    note = re.sub(
+                        r"gross=\d+(?:\.\d+)?m2,\s*ded=\d+(?:\.\d+)?m2,\s*net=\d+(?:\.\d+)?m2",
+                        f"gross={new_gross:.2f}m2, ded={ded:.2f}m2, net={new_net:.2f}m2",
+                        note,
+                    )
+                    updates["dimensions_note"] = note
+            else:
+                area_scale = ratio * ratio
+                new_qty = max(0.01, round(el.quantity * area_scale, 2))
+                updates["quantity"] = new_qty
+                if el.gross_area_m2 is not None:
+                    new_gross = max(0.01, round(el.gross_area_m2 * area_scale, 2))
+                    new_ded = min(new_gross, round(el.opening_deduction_m2 * area_scale, 2)) if el.opening_deduction_m2 else 0.0
+                    updates["gross_area_m2"] = new_gross
+                    updates["opening_deduction_m2"] = new_ded
+                    updates["net_area_m2"] = round(max(0.0, new_gross - new_ded), 2)
+                elif el.net_area_m2 is not None:
+                    updates["net_area_m2"] = round(max(0.0, el.net_area_m2 * area_scale), 2)
+        elif el.unit == "m3":
+            updates["quantity"] = max(0.0001, round(el.quantity * (ratio ** 3), 4))
+        else:
+            # nos / ls counts remain unchanged; only rescale out-of-range raw drawing dims.
+            if el.width_m is not None and el.width_m > OPENING_MAX_DIM_M:
+                updates["width_m"] = round(el.width_m * ratio, 4)
+            if el.height_m is not None and el.height_m > OPENING_MAX_DIM_M:
+                updates["height_m"] = round(el.height_m * ratio, 4)
+        rescaled_elements.append(el.model_copy(update=updates))
+
+    new_warnings = list(inv.warnings)
+    new_warnings.append(
+        f"SCALE_CONFIRMED_BY_HUMAN: reviewer='{reviewer}' set scale_factor_to_m={new_scale} "
+        f"(units={new_units}, ratio={ratio:.6g}x)."
+    )
+    return inv.model_copy(
+        update={
+            "units_detected": new_units,
+            "scale_factor_to_m": new_scale,
+            "scale_verified": True,
+            "scale_source": f"human_override:{reviewer}",
+            "elements": rescaled_elements,
+            "warnings": new_warnings,
+        }
+    )
+
+
 def _detect_pdf_scale_anchors(text: str, image_paths: list[str]) -> list[ScaleCandidate]:
     """Deterministic CPU architectural anchor detection (scale ratio text + 900mm door-swing arcs)."""
     candidates: list[ScaleCandidate] = []
 
-    # 1. Explicit graphic/printed scale notation (e.g., SCALE 1:50, 1:100).
+    # 1. Explicit graphic/printed scale notation (e.g., SCALE 1:50, 1:100, or multiline titleblock Scale ... 1:100).
     # Locked C1: PDF-point-to-meter = (0.0254 / 72.0) * N.
+    seen_denoms: set[int] = set()
     for m in re.finditer(r"\bSCALE\s*[:=]?\s*1\s*:\s*(\d{2,4})\b", text, flags=re.IGNORECASE):
         denom = float(m.group(1))
-        ratio_m_per_pt = round((0.0254 / 72.0) * denom, 6)
-        candidates.append(
-            ScaleCandidate(
-                source="pdf_scale_bar",
-                ratio_to_m=ratio_m_per_pt,
-                confidence=0.70,
-                evidence=f"Printed scale annotation '{m.group(0)}' (1:{int(denom)} -> {ratio_m_per_pt} m/pt)",
+        if 10 <= denom <= 2000 and int(denom) not in seen_denoms:
+            seen_denoms.add(int(denom))
+            ratio_m_per_pt = round((0.0254 / 72.0) * denom, 6)
+            candidates.append(
+                ScaleCandidate(
+                    source="pdf_scale_bar",
+                    ratio_to_m=ratio_m_per_pt,
+                    confidence=0.70,
+                    evidence=f"Printed scale annotation '{m.group(0)}' (1:{int(denom)} -> {ratio_m_per_pt} m/pt)",
+                )
             )
-        )
+    if not seen_denoms and re.search(r"\bSCALE\b", text, flags=re.IGNORECASE):
+        for m in re.finditer(r"(?m)^\s*1\s*:\s*(\d{2,4})\s*$", text):
+            denom = float(m.group(1))
+            if 10 <= denom <= 2000 and int(denom) not in seen_denoms:
+                seen_denoms.add(int(denom))
+                ratio_m_per_pt = round((0.0254 / 72.0) * denom, 6)
+                candidates.append(
+                    ScaleCandidate(
+                        source="pdf_scale_bar",
+                        ratio_to_m=ratio_m_per_pt,
+                        confidence=0.65,
+                        evidence=f"Standalone titleblock scale ratio '1:{int(denom)}' -> {ratio_m_per_pt} m/pt",
+                    )
+                )
 
     # 2. CPU OpenCV quarter-circle arc heuristic for standard 900mm door swing on raster scans.
     if image_paths:
@@ -2126,7 +2354,7 @@ def _parse_pdf_cpu(
         page_is_raster = len(page_text) < 25 and page_has_imgs
         if page_is_raster:
             raster_page_indices.append(page_idx)
-        if run_vision or page_is_raster or not page_text:
+        if page_is_raster or len(page_text) < 25 or os.getenv("ENABLE_YOLO_GPU", "false").lower() == "true":
             tmp_dir.mkdir(parents=True, exist_ok=True)
             dpi = ocr_tile_dpi if page_is_raster else 150
             img_path = tmp_dir / f"{path.stem}_p{page_idx + 1}.png"
@@ -2164,6 +2392,10 @@ def _parse_pdf_cpu(
         scale_verified = True
     elif units_detected == "mm":
         scale_factor_to_m = 0.001
+        scale_source = "header"
+        scale_verified = True
+    elif units_detected == "cm":
+        scale_factor_to_m = 0.01
         scale_source = "header"
         scale_verified = True
     elif units_detected == "m":
@@ -2596,10 +2828,15 @@ def run_sequential_vision_and_ocr(data: dict[str, Any]) -> dict[str, Any]:
             # On mixed PDFs, run CPU OCR strictly on raster pages so clean vector pages aren't duplicated/garbled.
             ocr_targets = [images[i] for i in raster_idxs if 0 <= i < len(images)]
             use_tiling = True
+        elif data.get("drawing_type") == "pdf_vector" and len(str(data.get("pdf_text") or "").strip()) >= 100:
+            # Clean vector PDF already carries substantial embedded text; skip slow CPU OCR subprocess.
+            ocr_targets = []
+            use_tiling = False
         else:
             ocr_targets = images
             use_tiling = False
-        ocr_lines = _run_tiled_paddleocr_cpu(ocr_targets, tile_enabled=use_tiling)
+        if ocr_targets:
+            ocr_lines = _run_tiled_paddleocr_cpu(ocr_targets, tile_enabled=use_tiling)
         for ow in list(_LAST_OCR_WARNINGS):
             if ow not in data["warnings"]:
                 data["warnings"].append(ow)
@@ -2653,7 +2890,9 @@ INTAKE_PROMPT = ChatPromptTemplate.from_messages(
             "summary, PDF text, and OCR notes into a clean RawCADInventory JSON object. "
             "Rules:\n"
             "1. Keep ALL pre-extracted cpu_elements verbatim (exact element_id, category, quantity, unit).\n"
-            "2. If cpu_elements is empty, extract architectural elements explicitly stated in pdf_text/ocr_notes.\n"
+            "2. If cpu_elements is empty, extract architectural elements explicitly stated in pdf_text/ocr_notes: "
+            "classify joinery-schedule doors/windows as category='door'/'window' with unit='nos' (never as 'wall' in m), "
+            "and only emit room/terrace/slab elements when an explicit quantity or count is present.\n"
             "3. Never fabricate quantities for unscaled/ambiguous sketches.\n"
             "4. Never emit elements for sheet titles, headers, or non-billable labels (e.g., 'SHEET 2', 'ANNEX').\n"
             "5. Preserve units_detected='unknown' whenever the drawing lacks scale/unit info.",
@@ -2748,6 +2987,7 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
         )
 
     pdf_budget = max(1000, int(payload.get("pdf_text_char_budget", DEFAULT_PDF_TEXT_CHAR_BUDGET)))
+    compacted_pdf_text = _compact_pdf_text_for_llm(payload.get("pdf_text", ""), pdf_budget)
     compact_payload = {
         "file_path": payload["file_path"],
         "drawing_type": payload["drawing_type"],
@@ -2755,7 +2995,7 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
         "scale_factor_to_m": payload["scale_factor_to_m"],
         "cpu_elements": raw_cpu_els,
         "dxf_texts": payload.get("dxf_texts", [])[:15],
-        "pdf_text": payload.get("pdf_text", "")[:pdf_budget],
+        "pdf_text": compacted_pdf_text,
         "ocr_notes": payload.get("ocr_notes", [])[:25],
         "warnings": payload.get("warnings", []),
     }
@@ -2763,13 +3003,18 @@ def _normalize_inventory(payload: dict[str, Any]) -> RawCADInventory:
     intake_timeout_sec = safe_env_float(
         "OLLAMA_INTAKE_TIMEOUT_SEC", DEFAULT_OLLAMA_INTAKE_TIMEOUT_SEC, min_val=0.05
     )
+    intake_num_predict = safe_env_int("OLLAMA_INTAKE_NUM_PREDICT", 1024, min_val=256)
 
     inv: RawCADInventory | None = None
     llm: Any = None
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     timed_out = False
     try:
-        llm = build_chat_ollama(temperature=0.0, timeout_sec=intake_timeout_sec)
+        llm = build_chat_ollama(
+            temperature=0.0,
+            timeout_sec=intake_timeout_sec,
+            num_predict=intake_num_predict,
+        )
         chain = INTAKE_PROMPT | llm.with_structured_output(RawCADInventory, method="json_schema")
         payload_arg = {"payload_json": json.dumps(compact_payload, separators=(",", ":"))}
         # Enforce a hard wall-clock deadline because ChatOllama streams NDJSON tokens

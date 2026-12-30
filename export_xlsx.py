@@ -9,8 +9,10 @@ Tabs:
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,8 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from schemas import BOQEstimate, RawCADInventory
+
+logger = logging.getLogger(__name__)
 
 INR_FMT = '"₹"#,##0.00'
 PCT_FMT = "0.0%"
@@ -378,7 +382,24 @@ def build_boq_workbook(
     tmp_path = Path(tmp_name)
     try:
         wb.save(tmp_path)
-        os.replace(tmp_path, target)
+        replaced = False
+        last_perm_err: PermissionError | None = None
+        for attempt in range(1, 6):
+            try:
+                os.replace(tmp_path, target)
+                replaced = True
+                break
+            except PermissionError as exc:
+                last_perm_err = exc
+                time.sleep(0.15 * attempt)
+        if not replaced:
+            logger.warning(
+                "os.replace locked for %s (%s); falling back to direct save.",
+                target,
+                last_perm_err,
+            )
+            wb.save(target)
+            tmp_path.unlink(missing_ok=True)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise

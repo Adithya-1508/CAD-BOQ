@@ -105,7 +105,7 @@ Benchmark JSON reports are written to `eval_reports/*.json` (gitignored).
 
 | Check / Metric | Verified Result | Notes |
 | :--- | :--- | :--- |
-| Zero-GPU CI Suite (`pytest -m "not gpu" -v`) | **`138 passed`** | Includes `test_final_hardening.py` (14 tests); `"torch" not in sys.modules` verified |
+| Zero-GPU CI Suite (`pytest -m "not gpu" -v`) | **`153 passed`** | Includes `test_final_hardening.py` (14 tests) and `test_real_world_ui_fixes.py` (15 tests); `"torch" not in sys.modules` verified |
 | Dependency Consistency (`pip check`) | **`No broken requirements found.`** | Zero new pip deps added across Features `001`–`010` |
 | Offline 20-Case Regression (`evals.py --offline --deterministic --subset all`) | **`7/7 Go/No-Go true` (`exit 0`)** | POSIX `/` paths; zero `\` backslashes in `samples/ground_truth.json` |
 | Clean Vector DXF Cases (`13` cases, no LLM) | `f1 = 1.00`, `rate = 1.00`, `first_pass = 1.00` | Includes `case_01` (`₹1,79,754.12`) & `case_02` (`₹4,84,263.15`) at `0.00%` error |

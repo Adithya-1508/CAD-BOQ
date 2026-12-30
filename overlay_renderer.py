@@ -15,6 +15,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 import ezdxf
@@ -436,7 +437,24 @@ def render_traceability_overlay(
             fh.write(svg_content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, svg_path)
+        replaced = False
+        last_perm_err: PermissionError | None = None
+        for attempt in range(1, 6):
+            try:
+                os.replace(tmp_path, svg_path)
+                replaced = True
+                break
+            except PermissionError as exc:
+                last_perm_err = exc
+                time.sleep(0.15 * attempt)
+        if not replaced:
+            logger.warning(
+                "os.replace locked for %s (%s); falling back to direct write.",
+                svg_path,
+                last_perm_err,
+            )
+            svg_path.write_text(svg_content, encoding="utf-8")
+            tmp_path.unlink(missing_ok=True)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise

@@ -26,7 +26,7 @@ from langgraph.graph import END, START, StateGraph
 from boq_agent import run_boq_estimator
 from export_xlsx import _safe_excel_text, build_boq_workbook
 from gpu_guard import flush_cuda_cache, get_vram_snapshot, safe_env_int
-from intake_chain import intake_chain
+from intake_chain import intake_chain, rescale_raw_inventory
 from overlay_renderer import render_traceability_overlay
 from rates_db import DEFAULT_RATE_BOOK_ID, get_rate_book, list_rate_books
 from schemas import (
@@ -143,6 +143,7 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
     skip_audit = bool(state.get("skip_llm_audit", False))
     rate_book_id = state.get("rate_book_id") or boq.rate_book_id or DEFAULT_RATE_BOOK_ID
     unresolved = state.get("unresolved_elements") or []
+    excluded_ids = state.get("excluded_element_ids") or []
 
     report = validate_boq(
         inv,
@@ -153,6 +154,7 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
         overridden_element_ids=overridden_ids,
         rate_book_id=rate_book_id,
         unresolved_elements=unresolved,
+        excluded_element_ids=excluded_ids,
         enable_wastage=bool(state.get("enable_wastage", False)),
     )
     errors = format_validation_errors(report)
@@ -221,6 +223,33 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
                 client_id=alias.client_id or client_id,
             )
 
+    if (
+        decision.action == "confirm_scale"
+        or decision.custom_scale_factor is not None
+        or decision.unit_override is not None
+    ):
+        cur_inv = RawCADInventory.model_validate(state["raw_inventory"])
+        rescaled = rescale_raw_inventory(
+            cur_inv,
+            custom_scale_factor=decision.custom_scale_factor,
+            unit_override=decision.unit_override,
+            reviewer=decision.reviewer,
+        )
+        updates["raw_inventory"] = rescaled.model_dump()
+        updates["retry_count"] = 0
+        updates["validation_errors"] = []
+        updates["repair_target_item_nos"] = []
+        updates["unresolved_elements"] = []
+        updates["catalog_miss_hints"] = {}
+        updates["overridden_element_ids"] = []
+        updates["override_validation_pending"] = False
+        updates["validated_with_override"] = False
+        updates["execution_log"] = [
+            f"human_approval: rescaled inventory to units={rescaled.units_detected}, "
+            f"scale_factor_to_m={rescaled.scale_factor_to_m} (routing back to boq_estimator_node)"
+        ]
+        return updates
+
     if decision.action == "override_items":
         if decision.override_boq is None:
             updates["final_status"] = "failed"
@@ -265,15 +294,34 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
                 notes=decision.notes,
                 client_id=client_id,
             )
-        # Feature 010 (#9): Selectively clear ONLY unresolved elements actually present in override_boq.
+        # Feature 010 (#9): Selectively clear ONLY unresolved elements actually present in override_boq
+        # or explicitly excluded as non-billable by the QS reviewer.
         resolved_ids = {
             (it.parent_element_id or it.element_id) for it in decision.override_boq.items
         }
+        excluded_ids = sorted(
+            (set(state.get("excluded_element_ids") or []) | set(decision.excluded_element_ids or []))
+            - resolved_ids
+        )
+        excluded_set = set(excluded_ids)
         remaining_unresolved = [
-            eid for eid in (state.get("unresolved_elements") or []) if eid not in resolved_ids
+            eid
+            for eid in (state.get("unresolved_elements") or [])
+            if eid not in resolved_ids and eid not in excluded_set
         ]
-        updates["boq_draft"] = decision.override_boq.model_dump()
+        override_boq_dump = decision.override_boq.model_dump()
+        if excluded_ids:
+            excl_note = f"HITL excluded non-billable element(s): {', '.join(excluded_ids)}."
+            assumptions = list(override_boq_dump.get("assumptions") or [])
+            if excl_note not in assumptions:
+                assumptions.append(excl_note)
+            override_boq_dump["assumptions"] = assumptions
+            updates["execution_log"] = [
+                f"human_approval: excluded {len(excluded_ids)} non-billable element(s): {', '.join(excluded_ids)}"
+            ]
+        updates["boq_draft"] = override_boq_dump
         updates["overridden_element_ids"] = sorted(set(overridden_ids))
+        updates["excluded_element_ids"] = excluded_ids
         updates["override_validation_pending"] = True
         updates["validation_errors"] = []
         updates["repair_target_item_nos"] = []
@@ -440,8 +488,10 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         "svg": str(svg_path),
     }
 
-    # Cache ONLY fully approved, validated BOQs with zero unresolved elements (never overrides).
+    # Cache ONLY fully approved, validated BOQs with zero unresolved elements (never overrides/human scale).
     unresolved = state.get("unresolved_elements") or []
+    excluded_ids = state.get("excluded_element_ids") or []
+    human_rescaled = inv is not None and str(inv.scale_source).startswith("human_override:")
     can_cache = (
         bool(file_sha)
         and not bool(state.get("force_math_fault_once", False))
@@ -450,6 +500,8 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         and not validated_with_override
         and not used_override_action
         and not unresolved
+        and not excluded_ids
+        and not human_rescaled
         and bool(boq.items)
         and not bool(state.get("requires_human_approval", False))
     )
@@ -520,6 +572,12 @@ def _route_after_human(
 ) -> Literal["finalize_node", "validator_node", "boq_estimator_node", "__end__"]:
     decision = state.get("human_decision") or {}
     action = decision.get("action", "approve")
+    if (
+        action == "confirm_scale"
+        or decision.get("custom_scale_factor") is not None
+        or decision.get("unit_override") is not None
+    ):
+        return "boq_estimator_node"
     if action == "approve":
         return "finalize_node"
     if action == "override_items":

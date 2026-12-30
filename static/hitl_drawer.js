@@ -121,10 +121,33 @@ export class HitlDrawer {
     const issueCodes = new Set(issues.map((i) => i.code));
     const hasScaleIssue = issueCodes.has("SCALE_UNKNOWN_REVIEW");
     const hasCatalogIssue = issueCodes.has("CATALOG_MISS_REVIEW") || (job.unresolved_elements || []).length > 0;
+    const hasNoElementsIssue = issueCodes.has("NO_ELEMENTS_REVIEW");
+    const invWarnings = (job.raw_inventory && Array.isArray(job.raw_inventory.warnings))
+      ? job.raw_inventory.warnings
+      : [];
+    const hasPdfTimeout = invWarnings.some((w) => String(w).startsWith("PDF_LLM_TIMEOUT"));
+    const hasOcrTimeout = invWarnings.some((w) => {
+      const s = String(w);
+      return s.startsWith("OCR_SUBPROCESS_TIMEOUT") || s.startsWith("OCR_SUBPROCESS_CRASHED");
+    });
 
     // 0. Live thread checkpoint status banner (prevents submitting on already-resolved threads)
     this._statusBannerEl = makeEl("div", "inline-alert hidden", "");
     this.bodyEl.appendChild(this._statusBannerEl);
+
+    // 0b. Accurate timeout/crash diagnostic banner when NO_ELEMENTS_REVIEW was caused by timeout
+    if (hasNoElementsIssue && (hasPdfTimeout || hasOcrTimeout)) {
+      const tBanner = makeEl("div", "timeout-banner");
+      const titleTxt = hasPdfTimeout
+        ? "Intake Timed Out (PDF_LLM_TIMEOUT)"
+        : "OCR Worker Timed Out or Crashed (OCR_SUBPROCESS_TIMEOUT)";
+      tBanner.appendChild(makeEl("div", "timeout-banner-title", titleTxt));
+      const detailTxt = hasPdfTimeout
+        ? "This drawing was NOT blank — structured PDF extraction exceeded the wall-clock timeout before elements could be verified. Click Re-estimate to retry or review manually."
+        : "This drawing was NOT blank — the CPU OCR subprocess timed out or crashed before text/elements could be extracted. Click Re-estimate to retry or inspect the PDF manually.";
+      tBanner.appendChild(makeEl("div", "timeout-banner-body", detailTxt));
+      this.bodyEl.appendChild(tBanner);
+    }
 
     // 1. Escalation Issues Card
     const issCard = makeEl("div", "hitl-card");
@@ -196,6 +219,24 @@ export class HitlDrawer {
       customField.appendChild(selectedScaleInput);
       scaleCard.appendChild(customField);
 
+      const presetWrap = makeEl("div", "hint-chips");
+      const presets = [
+        ["mm · 0.001", "0.001"],
+        ["cm · 0.01", "0.01"],
+        ["m · 1.0", "1.0"],
+        ["ft · 0.3048", "0.3048"],
+        ["in · 0.0254", "0.0254"],
+      ];
+      for (const [label, val] of presets) {
+        const chip = makeEl("button", "trade-chip", label);
+        chip.type = "button";
+        chip.addEventListener("click", () => {
+          selectedScaleInput.value = val;
+        });
+        presetWrap.appendChild(chip);
+      }
+      scaleCard.appendChild(presetWrap);
+
       const scaleErr = makeEl("div", "inline-alert hidden");
       const btnConfirmScale = makeEl("button", "btn btn-primary btn-block", "Confirm Scale & Resume");
       btnConfirmScale.type = "button";
@@ -212,7 +253,8 @@ export class HitlDrawer {
         const noteText = `Confirmed scale_factor_to_m=${factor}. ${notesInput.value}`.trim();
         await this._submitResume(
           {
-            action: "approve",
+            action: "confirm_scale",
+            custom_scale_factor: factor,
             reviewer: reviewerInput.value.trim() || "local-operator",
             notes: noteText,
           },
@@ -234,6 +276,22 @@ export class HitlDrawer {
       const unresolvedIds = job.unresolved_elements || [];
       const hintsMap = job.catalog_miss_hints || {};
       const rateBookId = job.rate_book_id || (job.boq_draft && job.boq_draft.rate_book_id) || "IN-BASE-2026";
+      const itemControls = {};
+
+      if (unresolvedIds.length > 1) {
+        const bulkRow = makeEl("div", "hint-chips");
+        const btnExcludeAll = makeEl("button", "btn btn-mini btn-warning", "Exclude All Remaining (Non-Billable)");
+        btnExcludeAll.type = "button";
+        btnExcludeAll.addEventListener("click", () => {
+          for (const id of unresolvedIds) {
+            if (!this.selections[id]?.rateRow && !this.selections[id]?.excluded) {
+              itemControls[id]?.setExcluded(true);
+            }
+          }
+        });
+        bulkRow.appendChild(btnExcludeAll);
+        catCard.appendChild(bulkRow);
+      }
 
       for (const elId of unresolvedIds) {
         const srcEl = invById[elId] || {
@@ -246,6 +304,7 @@ export class HitlDrawer {
         };
         this.selections[elId] = {
           rateRow: null,
+          excluded: false,
           overrideQty: Number(srcEl.quantity || 1),
           saveAlias: false,
           layerPattern: srcEl.layer || "",
@@ -255,11 +314,18 @@ export class HitlDrawer {
         const box = makeEl("div", "scale-option");
         box.style.flexDirection = "column";
         box.style.cursor = "default";
-        box.appendChild(
+        const itemHead = makeEl("div", "hitl-item-head");
+        itemHead.appendChild(
           makeEl("div", "mono", `${elId} · ${srcEl.category}/${srcEl.subtype} · ${srcEl.quantity} ${srcEl.unit} (layer: ${srcEl.layer})`)
         );
+        const btnExclude = makeEl("button", "btn btn-mini btn-warning", "Exclude (Non-Billable)");
+        btnExclude.type = "button";
+        itemHead.appendChild(btnExclude);
+        box.appendChild(itemHead);
 
         const chosenPill = makeEl("div", "selected-rate-pill hidden");
+        const excludedPill = makeEl("div", "excluded-pill hidden", "Excluded (Non-Billable)");
+        const pickerWrap = makeEl("div");
         const unitWarnWrap = makeEl("div", "hidden");
         const unitWarnText = makeEl("div", "field-meta", "");
         const qtyLabel = makeEl("label", "field");
@@ -279,7 +345,28 @@ export class HitlDrawer {
         unitWarnWrap.appendChild(unitWarnText);
         unitWarnWrap.appendChild(qtyLabel);
 
+        const setExcluded = (flag) => {
+          this.selections[elId].excluded = Boolean(flag);
+          if (flag) {
+            this.selections[elId].rateRow = null;
+            chosenPill.classList.add("hidden");
+            unitWarnWrap.classList.add("hidden");
+            pickerWrap.classList.add("hidden");
+            excludedPill.classList.remove("hidden");
+            btnExclude.textContent = "Undo Exclude";
+            btnExclude.className = "btn btn-mini btn-secondary";
+          } else {
+            pickerWrap.classList.remove("hidden");
+            excludedPill.classList.add("hidden");
+            btnExclude.textContent = "Exclude (Non-Billable)";
+            btnExclude.className = "btn btn-mini btn-warning";
+          }
+        };
+        btnExclude.addEventListener("click", () => setExcluded(!this.selections[elId].excluded));
+        itemControls[elId] = { setExcluded };
+
         const pickRate = (row) => {
+          if (this.selections[elId].excluded) setExcluded(false);
           this.selections[elId].rateRow = row;
           const unitChanged = Boolean(row.unit && srcEl.unit && row.unit !== srcEl.unit);
           chosenPill.textContent = `Selected: ${row.rate_code} — ₹${Number(row.unit_rate).toFixed(2)}/${row.unit}`;
@@ -306,7 +393,7 @@ export class HitlDrawer {
             chip.addEventListener("click", () => pickRate(h));
             hWrap.appendChild(chip);
           }
-          box.appendChild(hWrap);
+          pickerWrap.appendChild(hWrap);
         }
 
         // Full-width live FTS5 search input
@@ -314,10 +401,10 @@ export class HitlDrawer {
         searchIn.type = "text";
         searchIn.className = "hitl-search-input";
         searchIn.placeholder = `Search rates.db [${rateBookId}]...`;
-        box.appendChild(searchIn);
+        pickerWrap.appendChild(searchIn);
 
         const resultsBox = makeEl("div", "rate-results hidden");
-        box.appendChild(resultsBox);
+        pickerWrap.appendChild(resultsBox);
 
         const runSearch = debounce(async () => {
           const q = searchIn.value.trim();
@@ -356,6 +443,8 @@ export class HitlDrawer {
 
         searchIn.addEventListener("input", runSearch);
         searchIn.addEventListener("focus", runSearch);
+        box.appendChild(pickerWrap);
+        box.appendChild(excludedPill);
         box.appendChild(chosenPill);
         box.appendChild(unitWarnWrap);
 
@@ -369,7 +458,7 @@ export class HitlDrawer {
         });
         aliasLbl.appendChild(aliasChk);
         aliasLbl.appendChild(makeEl("span", "", `Save firm layer alias for future drawings (${srcEl.layer})`));
-        box.appendChild(aliasLbl);
+        pickerWrap.appendChild(aliasLbl);
 
         catCard.appendChild(box);
       }
@@ -380,18 +469,19 @@ export class HitlDrawer {
       btnOverride.dataset.hitlSubmit = "1";
       btnOverride.disabled = true;
       btnOverride.addEventListener("click", async () => {
-        const missing = unresolvedIds.filter((id) => !this.selections[id]?.rateRow);
+        const missing = unresolvedIds.filter((id) => !this.selections[id]?.rateRow && !this.selections[id]?.excluded);
         if (missing.length > 0) {
-          catErr.textContent = `Select a rate for: ${missing.join(", ")}`;
+          catErr.textContent = `Select a rate or Exclude (Non-Billable) for: ${missing.join(", ")}`;
           catErr.classList.remove("hidden");
           return;
         }
         catErr.classList.add("hidden");
+        const excludedElementIds = unresolvedIds.filter((id) => Boolean(this.selections[id]?.excluded));
         const overrideBoq = this._buildOverrideBoq(job);
         const layerAliases = [];
         for (const elId of unresolvedIds) {
           const sel = this.selections[elId];
-          if (sel.saveAlias && sel.layerPattern) {
+          if (!sel.excluded && sel.saveAlias && sel.rateRow && sel.layerPattern) {
             layerAliases.push({
               layer_pattern: sel.layerPattern,
               category: sel.rateRow.category || sel.srcEl.category || "other",
@@ -409,6 +499,7 @@ export class HitlDrawer {
             reviewer: reviewerInput.value.trim() || "local-operator",
             notes: notesInput.value.trim() || "Resolved CATALOG_MISS_REVIEW via Workbench UI",
             override_boq: overrideBoq,
+            excluded_element_ids: excludedElementIds,
             layer_aliases: layerAliases,
           },
           catErr,
@@ -473,7 +564,7 @@ export class HitlDrawer {
     const gstMode = base.gst_mode || "flat";
 
     for (const [elId, sel] of Object.entries(this.selections)) {
-      if (!sel.rateRow) continue;
+      if (sel.excluded || !sel.rateRow) continue;
       const qty = Number(sel.overrideQty || sel.srcEl.quantity || 1);
       const wPct = wastageOn ? Number(sel.rateRow.wastage_pct || 0) : 0;
       const wQty = round4((qty * wPct) / 100);

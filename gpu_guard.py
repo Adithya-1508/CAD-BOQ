@@ -136,6 +136,7 @@ def build_chat_ollama(
     temperature: float = 0.0,
     num_ctx: int | None = None,
     num_batch: int | None = None,
+    num_predict: int | None = None,
     model: str | None = None,
     timeout_sec: float | None = None,
 ) -> ChatOllama:
@@ -145,6 +146,8 @@ def build_chat_ollama(
         kwargs["client_kwargs"] = {
             "timeout": httpx.Timeout(connect=10.0, read=float(timeout_sec), write=30.0, pool=10.0)
         }
+    if num_predict is not None and num_predict > 0:
+        kwargs["num_predict"] = int(num_predict)
     return ChatOllama(
         model=model or os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
         base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
@@ -283,6 +286,7 @@ class GPUGuard:
                 project_name=rec.project_name or str(state.get("project_name") or ""),
                 grand_total=grand_total,
                 status=rec.status,
+                final_status=state.get("final_status"),
                 file_path=rec.file_path,
                 file_sha256=rec.file_sha256 or state.get("file_sha256"),
                 rate_book_id=rec.rate_book_id,

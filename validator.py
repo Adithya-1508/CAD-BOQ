@@ -47,6 +47,7 @@ def run_deterministic_validation(
     overridden_element_ids: list[str] | None = None,
     rate_book_id: str | None = None,
     unresolved_elements: list[str] | None = None,
+    excluded_element_ids: list[str] | None = None,
     enable_wastage: bool | None = None,
 ) -> tuple[bool, list[ValidationIssue], float, float]:
     """Run exact arithmetic (incl. wastage + GST modes), inventory truth, rate-DB, assembly & coverage checks."""
@@ -54,6 +55,7 @@ def run_deterministic_validation(
     rb_id = rate_book_id or boq.rate_book_id or DEFAULT_RATE_BOOK_ID
     book = get_rate_book(rb_id)
     unresolved_set = set(unresolved_elements or [])
+    excluded_set = set(excluded_element_ids or [])
     override_set = set(overridden_element_ids or [])
 
     # Currency match check against active rate book (C1: no silent relabeling).
@@ -117,22 +119,49 @@ def run_deterministic_validation(
             )
         )
 
+    # Emit audit warning when human reviewer excluded non-billable elements.
+    if excluded_set:
+        issues.append(
+            ValidationIssue(
+                severity="warning",
+                code="HITL_EXCLUDED_NON_BILLABLE",
+                message=(
+                    f"Human reviewer excluded {len(excluded_set)} non-billable element(s): "
+                    f"{', '.join(sorted(excluded_set))}."
+                ),
+            )
+        )
+
     # Feature 010 (H8): Fail-fast escalation for zero-geometry DXFs AND empty PDFs
     # (keeps SCALE_UNKNOWN_REVIEW intact when units_detected == 'unknown').
     if not inventory.elements and inventory.units_detected != "unknown":
+        inv_warns = list(inventory.warnings or [])
+        if any(w.startswith("PDF_LLM_TIMEOUT") for w in inv_warns):
+            no_el_msg = (
+                "PDF structured intake timed out (PDF_LLM_TIMEOUT) before billable elements "
+                "could be extracted; human review required."
+            )
+        elif any(w.startswith(("OCR_SUBPROCESS_TIMEOUT", "OCR_SUBPROCESS_CRASHED")) for w in inv_warns):
+            no_el_msg = (
+                "OCR subprocess timed out or crashed (OCR_SUBPROCESS_TIMEOUT) before elements "
+                "could be extracted; human review required."
+            )
+        else:
+            no_el_msg = (
+                "Drawing contains zero billable architectural elements (blank/cover/annotation-only sheet); "
+                "human review required."
+            )
         issues.append(
             ValidationIssue(
                 severity="error",
                 code="NO_ELEMENTS_REVIEW",
-                message=(
-                    "Drawing contains zero billable architectural elements (blank/cover/annotation-only sheet); "
-                    "human review required."
-                ),
+                message=no_el_msg,
             )
         )
         return False, issues, 0.0, 0.0
 
-    if inventory.elements and not boq.items and not unresolved_set:
+    has_billable_elements = any(el.element_id not in excluded_set for el in inventory.elements)
+    if has_billable_elements and not boq.items and not unresolved_set:
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -687,9 +716,9 @@ def run_deterministic_validation(
             )
         )
 
-    # 4. Element coverage check (skip elements already escalated via CATALOG_MISS_REVIEW)
+    # 4. Element coverage check (skip elements escalated via CATALOG_MISS_REVIEW or excluded non-billable)
     for el in inventory.elements:
-        if el.element_id not in covered_element_ids and el.element_id not in unresolved_set:
+        if el.element_id not in covered_element_ids and el.element_id not in unresolved_set and el.element_id not in excluded_set:
             issues.append(
                 ValidationIssue(
                     severity="error",
@@ -860,6 +889,7 @@ def validate_boq(
     overridden_element_ids: list[str] | None = None,
     rate_book_id: str | None = None,
     unresolved_elements: list[str] | None = None,
+    excluded_element_ids: list[str] | None = None,
     enable_wastage: bool | None = None,
 ) -> ValidationReport:
     """Execute the full Validator Gate: pure Python checks first, then optional batched LLM audit."""
@@ -871,6 +901,7 @@ def validate_boq(
         overridden_element_ids=overridden_element_ids,
         rate_book_id=rate_book_id,
         unresolved_elements=unresolved_elements,
+        excluded_element_ids=excluded_element_ids,
         enable_wastage=enable_wastage,
     )
 
