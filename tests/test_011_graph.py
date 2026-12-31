@@ -101,8 +101,10 @@ def _state(**over) -> dict:
     "warning",
     [
         "UNSUPPORTED_WALL_ENTITIES_DROPPED: 3 CIRCLE on A-WALL",
-        "NON_BILLABLE_GEOM_SKIPPED: skipped 4",
-        "NON_BILLABLE_INSERTS_SKIPPED: skipped 1",
+        # Above the benign magnitude thresholds (geom 50 / inserts 20);
+        # at/below-threshold behaviour is seeded in test_011_skip_thresholds.
+        "NON_BILLABLE_GEOM_SKIPPED: skipped 51 non-billable geometry entities",
+        "NON_BILLABLE_INSERTS_SKIPPED: skipped 21 non-architectural INSERT(s)",
         "VECTOR_PDF_OCR_SKIPPED: embedded text present",
         "HYBRID_OCR_SKIPPED: raster coverage below threshold",
         "WALL_COLLAPSE_REVIEW: ambiguous 3-track cluster",

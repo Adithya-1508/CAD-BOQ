@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -70,6 +71,49 @@ _WARNING_CODE_RE = re.compile(r"^([A-Z][A-Z0-9_]+):")
 # gates, since raster content may carry unextracted callouts.
 _VECTOR_OCR_SKIPPED_ZERO_IMAGES_RE = re.compile(r"\b0 image\(s\)|embedded_image_count=0\b")
 
+# Owner decision (PR #2 residual): skipped non-billable inserts/geometry are
+# routine content on real drawings (furniture blocks, excluded-layer
+# drafting), so gating on any occurrence trains rubber-stamping and destroys
+# the gate's signal. They are benign up to a magnitude threshold and gate
+# above it: mass skipping means the drawing's layer conventions differ from
+# intake's assumptions, which is exactly when a human must look. The warning
+# itself always remains in intake_warnings (drawer-visible with samples);
+# only the forced HITL interrupt is thresholded. Env-tunable; the env keys
+# are in state_store.ENGINE_ENV_KEYS so a threshold change cannot serve a
+# BOQ cached under the old gate.
+NON_BILLABLE_INSERTS_BENIGN_MAX = 20
+NON_BILLABLE_GEOM_BENIGN_MAX = 50
+_BENIGN_SKIP_THRESHOLDS = {
+    "NON_BILLABLE_INSERTS_SKIPPED": (
+        "NON_BILLABLE_INSERTS_BENIGN_MAX",
+        NON_BILLABLE_INSERTS_BENIGN_MAX,
+    ),
+    "NON_BILLABLE_GEOM_SKIPPED": (
+        "NON_BILLABLE_GEOM_BENIGN_MAX",
+        NON_BILLABLE_GEOM_BENIGN_MAX,
+    ),
+}
+# Anchored to the producer format ("CODE: skipped N ...") so a count buried
+# in layer/sample text later in the warning can never be read as the total.
+# The count must be a plain integer followed by whitespace: "skipped 20.5"
+# or "skipped many" do not parse and gate (fail safe).
+_SKIPPED_COUNT_RE = re.compile(
+    r"^(NON_BILLABLE_(?:INSERTS|GEOM)_SKIPPED): skipped ([0-9]+)(?=\s)"
+)
+
+
+def _benign_skip_threshold(code: str) -> int:
+    env_key, default = _BENIGN_SKIP_THRESHOLDS[code]
+    raw = os.getenv(env_key, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        # Misconfigured threshold fails safe: gate on any skip rather than
+        # silently widening the benign allowance or crashing validation.
+        return 0
+
 
 def _is_benign_intake_warning(warning: str) -> bool:
     text = str(warning).strip()
@@ -81,12 +125,46 @@ def _is_benign_intake_warning(warning: str) -> bool:
     code = m.group(1)
     if code == "VECTOR_PDF_OCR_SKIPPED":
         return bool(_VECTOR_OCR_SKIPPED_ZERO_IMAGES_RE.search(text))
+    if code in _BENIGN_SKIP_THRESHOLDS:
+        # Magnitude-thresholded in intake_drop_warnings (counts aggregate
+        # across warnings of the same code); never benign by code alone.
+        return False
     return code in _BENIGN_INTAKE_WARNING_CODES
 
 
 def intake_drop_warnings(warnings: list[str] | None) -> list[str]:
     """Return intake warnings that must gate the BOQ to HITL (default-deny)."""
-    return [w for w in (warnings or []) if not _is_benign_intake_warning(str(w))]
+    items = [str(w) for w in (warnings or [])]
+    # Aggregate skipped counts per thresholded code over distinct warnings
+    # (exact duplicates are the same aggregated event propagated twice, not
+    # two events; distinct warnings summing over the threshold gate, so
+    # splitting a mass skip across warnings cannot evade the gate).
+    totals: dict[str, int] = {}
+    unparseable: set[str] = set()
+    for text in dict.fromkeys(w.strip() for w in items):
+        m = _WARNING_CODE_RE.match(text)
+        if not m or m.group(1) not in _BENIGN_SKIP_THRESHOLDS:
+            continue
+        code = m.group(1)
+        count_match = _SKIPPED_COUNT_RE.match(text)
+        if count_match is None:
+            unparseable.add(code)
+        else:
+            totals[code] = totals.get(code, 0) + int(count_match.group(2))
+    gating_skip_codes = {
+        code
+        for code in _BENIGN_SKIP_THRESHOLDS
+        if code in unparseable or totals.get(code, 0) > _benign_skip_threshold(code)
+    }
+
+    def _gates(warning: str) -> bool:
+        text = warning.strip()
+        m = _WARNING_CODE_RE.match(text)
+        if m and m.group(1) in _BENIGN_SKIP_THRESHOLDS:
+            return m.group(1) in gating_skip_codes
+        return not _is_benign_intake_warning(text)
+
+    return [w for w in items if _gates(w)]
 
 
 def _q2(val: Decimal) -> float:

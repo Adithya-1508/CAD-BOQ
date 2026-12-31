@@ -55,6 +55,10 @@ ENGINE_ENV_KEYS = (
     "OLLAMA_INTAKE_NUM_PREDICT",
     "DEEPAGENT_RECURSION_LIMIT",
     "MAX_RETRIES",
+    # Validator HITL-gate thresholds: changing them changes whether a cached
+    # BOQ was auto-approved, so they belong in the cache key.
+    "NON_BILLABLE_INSERTS_BENIGN_MAX",
+    "NON_BILLABLE_GEOM_BENIGN_MAX",
 )
 
 
