@@ -66,6 +66,10 @@ _OCR_WORKER_PATH = Path(__file__).resolve().parent / "ocr_worker.py"
 _LAST_OCR_WARNINGS: list[str] = []
 
 _EXCLUDED_GEOM_TOKENS = ("-PATT", "_PATT", "ANNO", "TTLB", "NPLT", "HATCH")
+_GEOM_ENTITY_TYPES = frozenset(
+    {"LINE", "LWPOLYLINE", "POLYLINE", "ARC", "SPLINE", "CIRCLE", "ELLIPSE", "HATCH", "INSERT"}
+)
+HYBRID_RASTER_COVERAGE_THRESHOLD = 0.35
 _WALL_LAYER_KEYWORDS = ("WALL", "PAREDE", "PAREDES", "MURO", "MUROS")
 _ROOM_LAYER_KEYWORDS = ("ROOM", "FLR", "FLOOR", "PISO", "PISOS", "APISO", "SUELO")
 _CEIL_LAYER_KEYWORDS = ("CEIL", "ATETO", "TETO", "TECHO", "FORRO")
@@ -1327,6 +1331,8 @@ def _parse_dxf_cpu(
     skipped_non_billable_inserts = 0
     skipped_insert_layers: set[str] = set()
     skipped_insert_samples: set[str] = set()
+    excluded_geom_count = 0
+    excluded_geom_layers: set[str] = set()
 
     def _process_polyline_geometry(
         pts: list[tuple[float, float]],
@@ -1435,7 +1441,7 @@ def _parse_dxf_cpu(
         visited_blocks: frozenset[str],
         inherited_layer: str | None = None,
     ) -> None:
-        nonlocal expanded_block_count, expanded_entities_count, budget_capped
+        nonlocal expanded_block_count, expanded_entities_count, budget_capped, excluded_geom_count
         if depth > 0:
             expanded_entities_count += 1
             if expanded_entities_count > max_expanded_entities:
@@ -1464,6 +1470,18 @@ def _parse_dxf_cpu(
         # Skip hatch-pattern, annotation, title-block, non-plot & defpoints layers for geometry
         # (unless an explicit firm layer alias overrides classification).
         if alias_hit is None and _is_excluded_geom_layer(layer_u):
+            if etype in _GEOM_ENTITY_TYPES:
+                excluded_geom_count += 1
+                excluded_geom_layers.add(layer)
+            return
+        if (
+            alias_hit is None
+            and etype != "INSERT"
+            and etype in _GEOM_ENTITY_TYPES
+            and (_tokenize_cad_name(layer) & _NON_BILLABLE_ANNOTATION_LAYER_TOKENS)
+        ):
+            excluded_geom_count += 1
+            excluded_geom_layers.add(layer)
             return
 
         if etype == "LINE":
@@ -1756,6 +1774,11 @@ def _parse_dxf_cpu(
             f"NON_BILLABLE_INSERTS_SKIPPED: skipped {skipped_non_billable_inserts} non-architectural "
             f"annotation/drafting/furniture INSERT(s) across layer(s) {sorted(skipped_insert_layers)[:10]} "
             f"(samples: {sorted(skipped_insert_samples)[:8]})."
+        )
+    if excluded_geom_count > 0:
+        _add_hardening_warning(
+            f"NON_BILLABLE_GEOM_SKIPPED: skipped {excluded_geom_count} non-billable geometry "
+            f"entities on excluded layers {sorted(excluded_geom_layers)[:10]}."
         )
     if dropped_wall_entities:
         counts_str = ", ".join(f"{k}={v}" for k, v in sorted(dropped_wall_entities.items()))
@@ -2057,7 +2080,7 @@ def _parse_dxf_cpu(
                 overflow = other_els[max(0, remaining - 1) :]
                 agg_qty = round(sum(float(o["quantity"]) for o in overflow), 2)
                 agg_el = ExtractedElement(
-                    element_id=f"OTH-AGG",
+                    element_id="OTH-AGG",
                     category="other",
                     subtype="anonymous_cad_block",
                     layer=overflow[0]["layer"],
@@ -2324,6 +2347,43 @@ def _detect_pdf_scale_anchors(text: str, image_paths: list[str]) -> list[ScaleCa
     return candidates
 
 
+def _compute_page_raster_coverage(page: Any) -> tuple[int, float]:
+    """Return (embedded_image_count, max_image_coverage_ratio) clamped to [0.0, 1.0]."""
+    imgs = page.get_images(full=True) or []
+    img_count = len(imgs)
+    if img_count == 0:
+        return 0, 0.0
+    page_rect = page.rect
+    page_area = float(page_rect.width) * float(page_rect.height)
+    if page_area <= 0.0:
+        return img_count, 0.0
+    max_cov = 0.0
+    seen_xrefs: set[int] = set()
+    for img in imgs:
+        try:
+            xref = int(img[0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if xref in seen_xrefs:
+            continue
+        seen_xrefs.add(xref)
+        try:
+            rects = page.get_image_rects(xref) or []
+        except Exception:
+            continue
+        for r in rects:
+            try:
+                clipped = r & page_rect
+                r_area = max(0.0, float(clipped.width)) * max(0.0, float(clipped.height))
+            except Exception:
+                r_area = max(0.0, float(r.width)) * max(0.0, float(r.height))
+            if r_area > 0.0:
+                cov = min(1.0, r_area / page_area)
+                if cov > max_cov:
+                    max_cov = cov
+    return img_count, round(max_cov, 4)
+
+
 def _parse_pdf_cpu(
     path: Path,
     run_vision: bool = True,
@@ -2335,9 +2395,13 @@ def _parse_pdf_cpu(
     doc = pymupdf.open(str(path))
     texts: list[str] = []
     rendered_images: list[str] = []
+    page_rendered_images: dict[int, str] = {}
     raster_page_indices: list[int] = []
+    hybrid_page_indices: list[int] = []
     drawings_count = 0
     has_embedded_images = False
+    total_embedded_image_count = 0
+    max_image_coverage = 0.0
     tmp_dir = Path(".cache_renders")
 
     total_pages = len(doc)
@@ -2348,19 +2412,37 @@ def _parse_pdf_cpu(
         if page_text:
             texts.append(page_text)
         drawings_count += len(page.get_drawings())
-        page_has_imgs = bool(page.get_images(full=False))
+        img_count, page_max_cov = _compute_page_raster_coverage(page)
+        total_embedded_image_count += img_count
+        if page_max_cov > max_image_coverage:
+            max_image_coverage = page_max_cov
+        page_has_imgs = img_count > 0
         if page_has_imgs:
             has_embedded_images = True
         page_is_raster = len(page_text) < 25 and page_has_imgs
+        page_is_hybrid = (
+            len(page_text) >= 100
+            and page_has_imgs
+            and page_max_cov >= HYBRID_RASTER_COVERAGE_THRESHOLD
+        )
         if page_is_raster:
             raster_page_indices.append(page_idx)
-        if page_is_raster or len(page_text) < 25 or os.getenv("ENABLE_YOLO_GPU", "false").lower() == "true":
+        elif page_is_hybrid:
+            hybrid_page_indices.append(page_idx)
+        if (
+            page_is_raster
+            or page_is_hybrid
+            or len(page_text) < 25
+            or os.getenv("ENABLE_YOLO_GPU", "false").lower() == "true"
+        ):
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            dpi = ocr_tile_dpi if page_is_raster else 150
+            dpi = ocr_tile_dpi if (page_is_raster or page_is_hybrid) else 150
             img_path = tmp_dir / f"{path.stem}_p{page_idx + 1}.png"
             pix = page.get_pixmap(dpi=dpi)
             pix.save(str(img_path))
-            rendered_images.append(str(img_path))
+            img_str = str(img_path)
+            rendered_images.append(img_str)
+            page_rendered_images[page_idx] = img_str
     doc.close()
 
     joined_text = "\n".join(texts).strip()
@@ -2423,7 +2505,11 @@ def _parse_pdf_cpu(
         "dxf_texts": [],
         "drawings_count": drawings_count,
         "rendered_images": rendered_images,
+        "page_rendered_images": page_rendered_images,
         "raster_page_indices": raster_page_indices,
+        "hybrid_page_indices": hybrid_page_indices,
+        "embedded_image_count": total_embedded_image_count,
+        "max_image_coverage": max_image_coverage,
         "warnings": warnings,
     }
 
@@ -2815,23 +2901,61 @@ def _extract_elements_from_text_fallback(text: str, source: str) -> list[dict[st
 def run_sequential_vision_and_ocr(data: dict[str, Any]) -> dict[str, Any]:
     """Step 2: Run YOLOv11n -> VRAM flush -> tiled PaddleOCR(CPU) -> final VRAM flush."""
     images: list[str] = data.get("rendered_images", [])
+    page_rendered_images: dict[int, str] = data.get("page_rendered_images") or {}
     yolo_notes: list[str] = []
     ocr_lines: list[str] = []
 
-    if data.get("run_vision") and images:
-        yolo_notes = _run_yolo_sequential(images)
+    if data.get("run_vision"):
+        if images:
+            yolo_notes = _run_yolo_sequential(images)
+        pdf_text_len = len(str(data.get("pdf_text") or "").strip())
+        embedded_image_count = int(data.get("embedded_image_count", 0) or 0)
+        max_image_coverage = float(data.get("max_image_coverage", 0.0) or 0.0)
         raster_idxs = list(data.get("raster_page_indices") or [])
+        hybrid_idxs = list(data.get("hybrid_page_indices") or [])
         if data.get("drawing_type") == "pdf_raster":
             ocr_targets = images
             use_tiling = True
-        elif raster_idxs:
-            # On mixed PDFs, run CPU OCR strictly on raster pages so clean vector pages aren't duplicated/garbled.
-            ocr_targets = [images[i] for i in raster_idxs if 0 <= i < len(images)]
-            use_tiling = True
-        elif data.get("drawing_type") == "pdf_vector" and len(str(data.get("pdf_text") or "").strip()) >= 100:
-            # Clean vector PDF already carries substantial embedded text; skip slow CPU OCR subprocess.
+        elif raster_idxs or hybrid_idxs:
+            # On mixed/hybrid PDFs, run CPU OCR on raster and high-coverage hybrid pages only.
+            target_idxs = sorted(set(raster_idxs) | set(hybrid_idxs))
             ocr_targets = []
-            use_tiling = False
+            for idx in target_idxs:
+                if idx in page_rendered_images:
+                    ocr_targets.append(page_rendered_images[idx])
+                elif 0 <= idx < len(images):
+                    ocr_targets.append(images[idx])
+            use_tiling = True
+            if hybrid_idxs:
+                msg = (
+                    f"HYBRID_PDF_OCR_TRIGGERED: detected embedded raster coverage {max_image_coverage:.2f} "
+                    f"(>= {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f}) alongside {pdf_text_len} embedded text chars "
+                    f"on page(s) {[i + 1 for i in hybrid_idxs]}; running CPU PaddleOCR."
+                )
+                if msg not in data["warnings"]:
+                    data["warnings"].append(msg)
+        elif data.get("drawing_type") == "pdf_vector" and pdf_text_len >= 100:
+            if embedded_image_count == 0 or max_image_coverage < HYBRID_RASTER_COVERAGE_THRESHOLD:
+                # Pure vector PDF or vector PDF with small logo/stamp (< 0.35 coverage); skip CPU OCR.
+                ocr_targets = []
+                use_tiling = False
+                msg = (
+                    f"VECTOR_PDF_OCR_SKIPPED: skipped CPU PaddleOCR on vector PDF "
+                    f"({pdf_text_len} embedded text chars, {embedded_image_count} image(s), "
+                    f"max_coverage={max_image_coverage:.2f} < {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f})."
+                )
+                if msg not in data["warnings"]:
+                    data["warnings"].append(msg)
+            else:
+                ocr_targets = images
+                use_tiling = True
+                msg = (
+                    f"HYBRID_PDF_OCR_TRIGGERED: detected embedded raster coverage {max_image_coverage:.2f} "
+                    f"(>= {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f}) alongside {pdf_text_len} embedded text chars; "
+                    "running CPU PaddleOCR."
+                )
+                if msg not in data["warnings"]:
+                    data["warnings"].append(msg)
         else:
             ocr_targets = images
             use_tiling = False

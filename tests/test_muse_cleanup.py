@@ -247,6 +247,7 @@ def test_spline_wall_extraction_metres_and_mm(tmp_path: Path) -> None:
             for p1, p2 in zip(
                 list(sp.flattening(distance=0.01 * mult)),
                 list(sp.flattening(distance=0.01 * mult))[1:],
+                strict=False,
             )
         )
         fp = tmp_path / f"spline_{label}.dxf"

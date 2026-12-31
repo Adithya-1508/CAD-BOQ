@@ -241,7 +241,7 @@ def build_boq_workbook(
         c_gst_in.font = _INPUT_FONT
         ws_exec["C9"] = "Linked to Detailed BOQ GST % column"
     else:
-        c_gst_in.value = f"=IF((B12+B13)>0,B14/(B12+B13),0)"
+        c_gst_in.value = "=IF((B12+B13)>0,B14/(B12+B13),0)"
         ws_exec["C9"] = "Edit per-line GST % on Detailed BOQ tab"
     c_gst_in.number_format = PCT_FMT
     c_gst_in.border = _BORDER

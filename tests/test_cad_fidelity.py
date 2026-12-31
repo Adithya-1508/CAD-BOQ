@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import math
 import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ezdxf
-import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -56,7 +54,6 @@ def test_dwg_converter_timeout_and_failure(tmp_path: Path) -> None:
 def test_dwg_converter_happy_path_oda(tmp_path: Path) -> None:
     dwg = tmp_path / "happy.dwg"
     dwg.write_bytes(b"AC1032FAKE")
-    out_dir = tmp_path / "conv"
 
     def fake_run(cmd, **_kwargs):
         # Write a tiny valid DXF at ODA's expected output location (<out_dir>/out/happy.dxf)
