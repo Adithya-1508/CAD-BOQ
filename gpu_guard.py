@@ -499,6 +499,13 @@ class GPUGuard:
                         pass
                 return
             try:
+                # HIGH4: the caller may have been cancelled/timed out while
+                # this thread waited for the semaphore. Never start fn for
+                # an already-done future; returning here still runs the
+                # finally below (semaphore release, live-thread decrement,
+                # release_cb) so handed-off resources are not leaked.
+                if fut.done():
+                    return
                 res = fn(*args, **kwargs)
             except BaseException as exc:
                 if not fut.done():

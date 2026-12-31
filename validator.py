@@ -192,9 +192,11 @@ def run_deterministic_validation(
             )
         )
 
-    # Feature 011 (N-H4): drop/collapse/OCR-skip telemetry is a HITL gate, not a
-    # footnote. Threshold is any such warning: dropped geometry cannot be priced
-    # or retried back into existence, so a human must acknowledge the shortfall.
+    # Feature 011 (N-H4): drop/collapse/OCR-skip and scale/dimension-anomaly
+    # telemetry (e.g. SCALE_AUTO_NORMALIZED) is a HITL gate, not a footnote.
+    # Threshold is any such warning: dropped geometry cannot be priced or
+    # retried back into existence, and a re-derived scale must be confirmed,
+    # so a human must acknowledge the shortfall/anomaly.
     drop_warns = intake_drop_warnings(list(inventory.warnings or []))
     if drop_warns and not intake_drops_acknowledged:
         issues.append(
@@ -202,11 +204,13 @@ def run_deterministic_validation(
                 severity="error",
                 code="INTAKE_DROPS_REVIEW",
                 message=(
-                    f"Intake dropped/skipped geometry or OCR ({len(drop_warns)} warning(s)); "
-                    "BOQ may undercount and requires human review: " + "; ".join(drop_warns)
+                    "Intake dropped/skipped geometry or OCR, or reported "
+                    f"scale/dimension anomalies ({len(drop_warns)} warning(s)); "
+                    "BOQ may undercount or be mis-scaled and requires human "
+                    "review: " + "; ".join(drop_warns)
                 ),
-                expected="human acknowledgement of intake drops",
-                actual=f"{len(drop_warns)} drop warning(s)",
+                expected="human acknowledgement of intake drops/anomalies",
+                actual=f"{len(drop_warns)} gating warning(s)",
             )
         )
 

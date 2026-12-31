@@ -181,6 +181,7 @@ def test_first_pass_intake_drops_escalation_counts_as_validator_ok() -> None:
     """Feature 011: correct INTAKE_DROPS_REVIEW escalation is not a validator failure."""
     ref = {
         "expects_hitl_interrupt": False,
+        "allows_intake_drops_review": True,
         "expected_elements": [{"category": "wall", "rate_code": "WALL-BRK-200", "quantity": 10.0}],
         "expected_grand_total": 1000.0,
     }

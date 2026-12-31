@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -86,13 +87,55 @@ def _rebuild_langserve_models(fastapi_app: FastAPI) -> None:
                     pass
 
 
-_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "[::1]", "localhost"}
+
+
+def _argv_bind_host(argv: list[str] | None = None) -> str | None:
+    """Return the last ``--host`` value in argv (uvicorn CLI), or None.
+
+    Handles both ``--host 0.0.0.0`` and ``--host=0.0.0.0``; like argparse,
+    the last occurrence wins. A trailing ``--host`` with no value (or a
+    following flag) is ignored -- uvicorn itself rejects that invocation.
+    """
+    args = sys.argv[1:] if argv is None else argv
+    found: str | None = None
+    for idx, arg in enumerate(args):
+        if arg == "--host":
+            if idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+                found = args[idx + 1]
+        elif arg.startswith("--host="):
+            found = arg[len("--host=") :]
+    return found
 
 
 def check_bind_safety(host: str | None = None) -> None:
-    """Fail closed: non-loopback bind without API key is refused (011)."""
-    bind = (host or os.getenv("BOQ_BIND_HOST") or os.getenv("UVICORN_HOST") or "127.0.0.1").strip()
-    if bind in _LOOPBACK_HOSTS:
+    """Fail closed: non-loopback bind without API key is refused (011).
+
+    Bind resolution, most authoritative first: explicit ``host`` argument,
+    then the uvicorn CLI ``--host`` in ``sys.argv`` (so
+    ``uvicorn server:app --host 0.0.0.0`` cannot slip past a loopback
+    env default -- the CLI is what actually binds, and it likewise
+    overrides ``UVICORN_HOST`` in uvicorn itself), then ``BOQ_BIND_HOST`` /
+    ``UVICORN_HOST`` env, then loopback.
+
+    Limitation: argv only reflects this process's command line. A
+    programmatic ``uvicorn.run(host=...)`` embed or a reverse proxy in
+    front of a loopback bind is invisible here; set ``BOQ_BIND_HOST`` to
+    the externally reachable host (and ``BOQ_API_KEY``) in those setups.
+    """
+    if host is not None:
+        bind = host.strip()
+    else:
+        argv_host = _argv_bind_host()
+        if argv_host is not None:
+            bind = argv_host.strip()
+        else:
+            bind = (
+                os.getenv("BOQ_BIND_HOST") or os.getenv("UVICORN_HOST") or "127.0.0.1"
+            ).strip()
+    # An empty host binds all interfaces (INADDR_ANY); only the explicit
+    # loopback names pass, everything else fails closed below.
+    if bind.lower() in _LOOPBACK_HOSTS:
         return
     if os.getenv("BOQ_API_KEY", "").strip():
         return
@@ -310,6 +353,12 @@ _intake_state = {"zombies": 0}
 _intake_state_lock = threading.Lock()
 
 
+def _zombie_count() -> int:
+    """Read the zombie-thread count under its lock (writers hold it too)."""
+    with _intake_state_lock:
+        return _intake_state["zombies"]
+
+
 def _intake_timeout() -> float:
     return safe_env_float("PARSE_INVOKE_TIMEOUT_SEC", 180.0, min_val=1.0)
 
@@ -345,18 +394,38 @@ async def _guarded_intake_async(req: IntakeRequest | dict[str, Any]) -> RawCADIn
     task = asyncio.ensure_future(
         asyncio.to_thread(_run_intake_holding_sem, parsed, owner_key)
     )
+    # HIGH5(a): one budget for acquire + run. Time spent waiting for the
+    # semaphore counts against the timeout; wait_for only gets what is
+    # left of the deadline, not a fresh full timeout.
+    loop = asyncio.get_running_loop()
+    remaining = max(0.01, deadline - loop.time())
     try:
-        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        return await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
     except BaseException:
-        # Thread keeps semaphore until it exits; count as zombie meanwhile.
-        with _intake_state_lock:
-            _intake_state["zombies"] += 1
-
-        def _done(_t: Any) -> None:
+        # HIGH5(c): only a still-running thread is a zombie. A normal
+        # intake exception (or a cancel landing after completion) means
+        # the thread already exited and released the semaphore, so do
+        # not inflate the count or attach a callback that would later
+        # decrement someone else's zombie.
+        if not task.done():
             with _intake_state_lock:
-                _intake_state["zombies"] = max(0, _intake_state["zombies"] - 1)
+                _intake_state["zombies"] += 1
 
-        task.add_done_callback(_done)
+            def _done(_t: Any) -> None:
+                # HIGH5(b): consume the abandoned task's exception so it
+                # is not reported as "never retrieved" at GC time. Done
+                # before the decrement so observers seeing the count drop
+                # know the exception has been retrieved.
+                try:
+                    if not _t.cancelled():
+                        _t.exception()
+                finally:
+                    with _intake_state_lock:
+                        _intake_state["zombies"] = max(
+                            0, _intake_state["zombies"] - 1
+                        )
+
+            task.add_done_callback(_done)
         raise
 
 
@@ -439,7 +508,7 @@ async def health(request: Request) -> dict[str, Any]:
         "ocr_device": os.getenv("OCR_DEVICE", "cpu"),
         "queue_depth": gpu_guard.queue_depth,
         "live_worker_threads": gpu_guard.live_worker_threads,
-        "intake_zombie_threads": _intake_state["zombies"],
+        "intake_zombie_threads": _zombie_count(),
         "vram": get_vram_snapshot(stage="health"),
         "langsmith_tracing_active": tracing_enabled,
     }
@@ -580,7 +649,7 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
         "status": rec.status,
         "queue_depth": gpu_guard.queue_depth,
         "live_worker_threads": gpu_guard.live_worker_threads,
-        "intake_zombie_threads": _intake_state["zombies"],
+        "intake_zombie_threads": _zombie_count(),
     }
 
 

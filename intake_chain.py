@@ -657,7 +657,13 @@ def _is_hard_excluded_geometry(layer: str, etype: str) -> bool:
     if "HATCH" in tokens:
         if etype != "HATCH":
             return True  # hatch-pattern lines/INSERTs, incl. "wall-hatch"
-        return not _has_architectural_evidence(layer)
+        # HATCH allow-through is room/ceiling only: a wall-fill hatch
+        # (A-WALL-HATCH) is drafting pattern, not an unhandled drop.
+        room_ceil_tokens = {
+            "ROOM", "ROOMS", "FLR", "FLOOR", "PISO", "PISOS", "APISO", "SUELO",
+            "CEIL", "CEILING", "ATETO", "TETO", "TECHO", "FORRO",
+        }
+        return not (tokens & room_ceil_tokens)
     return False
 
 
@@ -1139,8 +1145,11 @@ def _verify_dxf_scale(
     u_name, u_val = standard
     if header_units == "unknown" or abs(u_val - header_scale) / max(header_scale, 1e-9) > 0.10:
         warnings.append(
-            f"SCALE_AUTO_NORMALIZED: {len(dim_ratios)} consistent DIMENSION entities indicate {u_name} "
-            f"(ratio={u_val}), overriding $INSUNITS={header_units}."
+            f"SCALE_AUTO_NORMALIZED: DIMENSION consensus ratio={consensus:.6f} m/unit "
+            f"({len(dim_ratios)} ratio(s) considered) matches standard unit {u_name} "
+            f"(ratio={u_val}); $INSUNITS={header_units} "
+            + ("is unset" if header_units == "unknown" else "disagrees")
+            + ", so the dimension-derived scale was applied pending human review."
         )
         return u_name, u_val, True, "dxf_dimension", candidates, warnings
 
@@ -1577,12 +1586,20 @@ def _parse_dxf_cpu(
         )
 
     def _geometry_snapshot() -> tuple[Any, ...]:
+        # Complete over every geometry accumulator a polyline branch could
+        # mutate (walls/rooms/ceiling/curved/glazing today; door-swing arcs,
+        # block/opening counters and hatch rooms included so a future
+        # polyline mutation there can never read as "unhandled").
         return (
             len(raw_wall_segments),
             len(explicit_rooms),
             len(glazing_points),
             round(sum(float(v["area"]) for v in ceiling_by_subtype.values()), 9),
             round(sum(v[0] for v in curved_wall_len_by_subtype.values()), 9),
+            len(door_swing_arcs),
+            sum(block_counts.values()),
+            len(opening_points),
+            len(hatch_rooms),
         )
 
     def _count_unhandled(etype: str, layer: str, depth: int) -> None:
@@ -1600,6 +1617,7 @@ def _parse_dxf_cpu(
         inherited_layer: str | None = None,
     ) -> None:
         nonlocal expanded_block_count, expanded_entities_count, budget_capped, excluded_geom_count
+        nonlocal skipped_non_billable_inserts
         if depth > 0:
             expanded_entities_count += 1
             if expanded_entities_count > max_expanded_entities:
@@ -1628,14 +1646,25 @@ def _parse_dxf_cpu(
         # Feature 011 (N-H3): hard tokens / hatch-pattern layers always exclude;
         # soft annotation tokens (GRID/NOTES/SYMBOL/DIM/...) yield to exact-token
         # architectural evidence (A-WALL-GRID, DIM-WALL, A-ROOM-HATCH extract).
-        if alias_hit is None and etype != "INSERT":
-            _warn_soft_token_overridden(layer)
         if alias_hit is None and _is_hard_excluded_geometry(layer, etype):
-            if etype in _GEOM_ENTITY_TYPES:
+            if etype == "INSERT" and (
+                layer_u == "DEFPOINTS" or any(t in layer_u for t in ("ANNO", "NPLT"))
+            ):
+                # Real blocks on DEFPOINTS/ANNO/NPLT count as skipped
+                # non-billable INSERTs, but internal AutoCAD anonymous
+                # blocks (*D/*X/*T) are silently skipped first.
+                bname = str(ent.dxf.name)
+                if not bname.upper().startswith(("*D", "*X", "*T")):
+                    skipped_non_billable_inserts += 1
+                    skipped_insert_layers.add(layer)
+                    if len(skipped_insert_samples) < 12:
+                        skipped_insert_samples.add(f"{bname}@{layer}")
+            elif etype in _GEOM_ENTITY_TYPES:
                 excluded_geom_count += 1
                 excluded_geom_layers.add(layer)
-            else:
-                _count_unhandled(etype, layer, depth)
+            # else: annotation entity (POINT/LEADER/...) on a hard-excluded
+            # layer is definitionally non-billable -- drop silently, never
+            # UNHANDLED_ENTITIES_DROPPED gating a valid DXF.
             return
         if (
             alias_hit is None
@@ -1647,6 +1676,12 @@ def _parse_dxf_cpu(
             excluded_geom_count += 1
             excluded_geom_layers.add(layer)
             return
+        # Soft-token telemetry only after hard/soft exclusion checks, so it
+        # never claims extraction for geometry that was excluded above
+        # (e.g. A-WALL-ANNO-GRID). INSERTs warn in their branch, after the
+        # TITLE/BORDER check.
+        if alias_hit is None and etype != "INSERT":
+            _warn_soft_token_overridden(layer)
 
         if etype == "LINE":
             s, e = ent.dxf.start, ent.dxf.end
@@ -1768,11 +1803,29 @@ def _parse_dxf_cpu(
                     hatch_rooms.append((layer, hp, h_cat, h_sub, h_prov))
                     if h_prov and h_prov not in room_alias_provenance:
                         room_alias_provenance.append(h_prov)
+            elif (alias_hit is not None and alias_hit["category"] == "ceiling") or (
+                alias_hit is None and _is_ceil_layer(layer_u)
+            ):
+                # Ceiling hatch (A-CEIL-HATCH) is ceiling area, mirroring the
+                # closed-ceiling-polyline path.
+                c_sub = alias_hit["subtype"] if alias_hit is not None else "acoustic_grid_ceiling"
+                c_prov = f"alias:{alias_hit['layer_pattern']}" if alias_hit is not None else ""
+                _hatch_polys = _extract_hatch_polygons(ent, scale)
+                if not _hatch_polys:
+                    _count_unhandled(etype, layer, depth)
+                for hp in _hatch_polys:
+                    c_info = ceiling_by_subtype.setdefault(
+                        c_sub, {"area": 0.0, "layer": layer, "provs": []}
+                    )
+                    c_info["area"] += float(hp.area)
+                    if c_prov and c_prov not in c_info["provs"]:
+                        c_info["provs"].append(c_prov)
+                    if c_prov and c_prov not in ceiling_alias_provenance:
+                        ceiling_alias_provenance.append(c_prov)
             else:
                 _count_unhandled(etype, layer, depth)
 
         elif etype == "INSERT":
-            nonlocal skipped_non_billable_inserts
             bname = str(ent.dxf.name)
             bname_u = bname.upper()
             # Locked C5: skip internal AutoCAD dimension/hatch/table anonymous blocks.
@@ -1782,8 +1835,6 @@ def _parse_dxf_cpu(
             # wins: a DOOR block on A-SYMBOL (or A-DOOR-NOTES) still extracts.
             # TITLE/BORDER layers never yield.
             layer_tokens = _tokenize_cad_name(layer)
-            if alias_hit is None:
-                _warn_soft_token_overridden(layer, bname)
             if alias_hit is None and (
                 (layer_tokens & {"TITLE", "BORDER"})
                 or (
@@ -1797,6 +1848,10 @@ def _parse_dxf_cpu(
                 if len(skipped_insert_samples) < 12:
                     skipped_insert_samples.add(f"{bname}@{layer}")
                 return
+            # Soft-token telemetry only once the INSERT is known to extract
+            # (never for anonymous/TITLE/BORDER/soft-excluded INSERTs).
+            if alias_hit is None:
+                _warn_soft_token_overridden(layer, bname)
             # Feature 006: Guard cycles and recursively expand composite/nested INSERT blocks via virtual_entities().
             if bname_u in visited_blocks:
                 _add_hardening_warning(f"BLOCK_CYCLE_DETECTED: circular reference to '{bname}' skipped.")
@@ -2235,7 +2290,7 @@ def _parse_dxf_cpu(
                 quantity=clg_val,
                 unit="m2",
                 dimensions_note=(
-                    "Closed ceiling polyline"
+                    "Closed ceiling polygon (polyline/hatch)"
                     + (f" | {', '.join(c_provs)}" if c_provs else "")
                 ),
                 confidence=0.93,
@@ -3222,11 +3277,16 @@ def run_sequential_vision_and_ocr(data: dict[str, Any]) -> dict[str, Any]:
             ocr_targets = images
             use_tiling = False
             if not ocr_targets:
+                # Distinct gating code: with <25 text chars and no render,
+                # OCR was the only evidence path -- never the benign
+                # zero-image VECTOR_PDF_OCR_SKIPPED.
                 _warn_once(
-                    f"VECTOR_PDF_OCR_SKIPPED: skipped CPU PaddleOCR on PDF with {pdf_text_len} "
-                    f"embedded text chars, {embedded_image_count} image(s), "
-                    f"union_coverage={coverage:.2f} and no rendered page image."
+                    f"OCR_SKIPPED_NO_RENDER: short-text PDF ({pdf_text_len} embedded "
+                    f"text chars, {embedded_image_count} image(s), "
+                    f"union_coverage={coverage:.2f}) has no rendered page image; "
+                    "CPU PaddleOCR skipped and scale downgraded."
                 )
+                data["scale_verified"] = False
         else:
             ocr_targets = images
             use_tiling = False
@@ -3263,7 +3323,10 @@ def run_sequential_vision_and_ocr(data: dict[str, Any]) -> dict[str, Any]:
             data["scale_factor_to_m"] = 0.001 if ocr_units == "mm" else 1.0
             data["scale_verified"] = True
             data["scale_source"] = "ocr_text"
-    elif any(
+    # Independent if, never elif: partial multi-page OCR (page-1 text plus a
+    # page-2 crash) must still downgrade, and a crash wins over any
+    # OCR-text units upgrade above.
+    if any(
         w.startswith(("OCR_SUBPROCESS_CRASHED", "OCR_SUBPROCESS_TIMEOUT", "OCR_CRASHED"))
         for w in data["warnings"]
     ) and (

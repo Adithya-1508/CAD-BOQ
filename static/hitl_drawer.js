@@ -122,11 +122,13 @@ export class HitlDrawer {
     const hasScaleIssue = issueCodes.has("SCALE_UNKNOWN_REVIEW");
     const hasCatalogIssue = issueCodes.has("CATALOG_MISS_REVIEW") || (job.unresolved_elements || []).length > 0;
     const hasNoElementsIssue = issueCodes.has("NO_ELEMENTS_REVIEW");
-    const invWarnings = [
+    // raw_inventory.warnings and intake_warnings carry the same warnings
+    // (011 telemetry propagation); dedupe so each renders exactly once.
+    const invWarnings = Array.from(new Set([
       ...((job.raw_inventory && Array.isArray(job.raw_inventory.warnings)) ? job.raw_inventory.warnings : []),
       ...(Array.isArray(job.intake_warnings) ? job.intake_warnings : []),
       ...(Array.isArray(job.warnings) ? job.warnings : []),
-    ];
+    ].map(String)));
     const hasPdfTimeout = invWarnings.some((w) => String(w).startsWith("PDF_LLM_TIMEOUT"));
     const hasOcrTimeout = invWarnings.some((w) => {
       const s = String(w);

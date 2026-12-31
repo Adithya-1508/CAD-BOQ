@@ -385,6 +385,7 @@
   "adv_03_mislabeled_mm_as_m.dxf": {
     "file_path": "samples/adv_03_mislabeled_mm_as_m.dxf",
     "description": "Mislabeled mm-as-m DXF with consistent DIMENSIONs",
+    "allows_intake_drops_review": true,
     "currency": "INR",
     "expected_elements": [
       {
@@ -958,6 +959,7 @@
   "adv_14_hatched_rooms.dxf": {
     "file_path": "samples/adv_14_hatched_rooms.dxf",
     "description": "HATCH-only room boundaries with column island hole",
+    "allows_intake_drops_review": true,
     "currency": "INR",
     "expected_elements": [
       {
@@ -994,6 +996,7 @@
   "adv_15_xref_paperspace.dxf": {
     "file_path": "samples/adv_15_xref_paperspace.dxf",
     "description": "Unresolved XREF warning + ignored PAPERSPACE title block",
+    "allows_intake_drops_review": true,
     "currency": "INR",
     "expected_elements": [
       {
