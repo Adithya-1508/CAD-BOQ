@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -85,6 +86,25 @@ def _rebuild_langserve_models(fastapi_app: FastAPI) -> None:
                     pass
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def check_bind_safety(host: str | None = None) -> None:
+    """Fail closed: non-loopback bind without API key is refused (011)."""
+    bind = (host or os.getenv("BOQ_BIND_HOST") or os.getenv("UVICORN_HOST") or "127.0.0.1").strip()
+    if bind in _LOOPBACK_HOSTS:
+        return
+    if os.getenv("BOQ_API_KEY", "").strip():
+        return
+    if os.getenv("BOQ_ALLOW_INSECURE_BIND", "").strip() == "1":
+        logger.warning("Insecure non-loopback bind %s without BOQ_API_KEY (override set).", bind)
+        return
+    raise RuntimeError(
+        f"Refusing non-loopback bind {bind!r} without BOQ_API_KEY; "
+        "set BOQ_API_KEY or BOQ_ALLOW_INSECURE_BIND=1 to override."
+    )
+
+
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     os.environ.setdefault("CHECKPOINTER_TYPE", "sqlite")
@@ -99,6 +119,7 @@ async def lifespan(fastapi_app: FastAPI):
     get_master_graph()
     await gpu_guard.start()
     _rebuild_langserve_models(fastapi_app)
+    check_bind_safety()
     if not os.getenv("BOQ_API_KEY", "").strip():
         logger.warning(
             "BOQ_API_KEY is unset (safe for 127.0.0.1 local use only). "
@@ -279,15 +300,64 @@ async def root_redirect() -> RedirectResponse:
     return RedirectResponse(url="/ui", status_code=307)
 
 
+# Unified GPU exclusion: parse intake shares gpu_guard's thread semaphore
+# with queued BOQ jobs (held for the whole workflow) and the workflow
+# intake node, so parse-vs-job GPU work can never overlap. Held by the
+# worker thread itself, so cancel/timeout can never release it while
+# intake runs.
+_intake_sem = gpu_guard.thread_semaphore
+_intake_state = {"zombies": 0}
+_intake_state_lock = threading.Lock()
+
+
+def _intake_timeout() -> float:
+    return safe_env_float("PARSE_INVOKE_TIMEOUT_SEC", 180.0, min_val=1.0)
+
+
+def _run_intake_holding_sem(
+    parsed: IntakeRequest, owner_key: Any = None
+) -> RawCADInventory:
+    try:
+        return intake_chain.invoke(parsed)
+    finally:
+        _intake_sem.release(owner_key=owner_key)
+
+
 def _guarded_intake_sync(req: IntakeRequest | dict[str, Any]) -> RawCADInventory:
     parsed = IntakeRequest.model_validate(req) if isinstance(req, dict) else req
-    return intake_chain.invoke(parsed)
+    if not _intake_sem.acquire(timeout=_intake_timeout()):
+        raise TimeoutError("Intake busy: GPU semaphore not acquired within timeout")
+    return _run_intake_holding_sem(parsed)
 
 
 async def _guarded_intake_async(req: IntakeRequest | dict[str, Any]) -> RawCADInventory:
     parsed = IntakeRequest.model_validate(req) if isinstance(req, dict) else req
-    async with gpu_guard.semaphore:
-        return await asyncio.to_thread(intake_chain.invoke, parsed)
+    timeout = _intake_timeout()
+    # Poll-acquire under an explicit owner token: a cancelled waiter holds
+    # nothing and leaves no thread blocked in acquire() that could later
+    # seize the semaphore unreleased (verifier HIGH: cancellation leak).
+    owner_key = ("parse-async", uuid.uuid4().hex)
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not _intake_sem.try_acquire(owner_key=owner_key):
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("Intake busy: GPU semaphore not acquired within timeout")
+        await asyncio.sleep(0.01)
+    task = asyncio.ensure_future(
+        asyncio.to_thread(_run_intake_holding_sem, parsed, owner_key)
+    )
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    except BaseException:
+        # Thread keeps semaphore until it exits; count as zombie meanwhile.
+        with _intake_state_lock:
+            _intake_state["zombies"] += 1
+
+        def _done(_t: Any) -> None:
+            with _intake_state_lock:
+                _intake_state["zombies"] = max(0, _intake_state["zombies"] - 1)
+
+        task.add_done_callback(_done)
+        raise
 
 
 guarded_intake_chain = RunnableLambda(
@@ -333,6 +403,7 @@ def _format_job_response(rec) -> dict[str, Any]:
         "unresolved_elements": state.get("unresolved_elements", []),
         "catalog_miss_hints": state.get("catalog_miss_hints", {}),
         "raw_inventory": state.get("raw_inventory"),
+        "intake_warnings": state.get("intake_warnings") or ((state.get("raw_inventory") or {}).get("warnings") if isinstance(state.get("raw_inventory"), dict) else []) or [],
         "validation_report": state.get("validation_report"),
         "boq_draft": boq_draft,
         "cache_hit": bool(rec.cache_hit or state.get("cache_hit", False)),
@@ -345,7 +416,15 @@ def _format_job_response(rec) -> dict[str, Any]:
 
 
 @app.get("/health")
-async def health() -> dict[str, Any]:
+async def health(request: Request) -> dict[str, Any]:
+    expected = os.getenv("BOQ_API_KEY", "").strip()
+    if expected:
+        provided = request.headers.get("X-API-Key", "").strip()
+        auth = request.headers.get("Authorization", "").strip()
+        if not provided and auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+        if not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
+            return {"status": "ok"}
     tracing_enabled = (
         os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true"
         and bool(os.getenv("LANGCHAIN_API_KEY") or os.getenv("LANGSMITH_API_KEY"))
@@ -359,6 +438,8 @@ async def health() -> dict[str, Any]:
         "alias_revision": get_alias_revision(),
         "ocr_device": os.getenv("OCR_DEVICE", "cpu"),
         "queue_depth": gpu_guard.queue_depth,
+        "live_worker_threads": gpu_guard.live_worker_threads,
+        "intake_zombie_threads": _intake_state["zombies"],
         "vram": get_vram_snapshot(stage="health"),
         "langsmith_tracing_active": tracing_enabled,
     }
@@ -498,6 +579,8 @@ async def generate_boq(req: GenerateBOQRequest) -> dict[str, Any]:
         "thread_id": rec.thread_id,
         "status": rec.status,
         "queue_depth": gpu_guard.queue_depth,
+        "live_worker_threads": gpu_guard.live_worker_threads,
+        "intake_zombie_threads": _intake_state["zombies"],
     }
 
 
