@@ -350,9 +350,29 @@ def _extract_hitl_codes(outputs: dict[str, Any]) -> list[str]:
     codes = {
         str(iss.get("code"))
         for iss in report.get("issues", [])
-        if iss.get("code") in {"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW"}
+        if iss.get("code") in {"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW", "INTAKE_DROPS_REVIEW"}
     }
     return sorted(codes)
+
+
+def _solely_intake_drops_escalation(status: str, report: dict[str, Any]) -> bool:
+    """True when HITL escalation is solely the feature-011 telemetry gate.
+
+    INTAKE_DROPS_REVIEW means the validator correctly refused to auto-approve
+    a BOQ whose intake dropped/skipped geometry or OCR. That is the gate
+    working, not a validator failure: every other deterministic check passed
+    (any genuine failure would add its own error issue and break the
+    "solely" condition). Warning-severity issues do not block approval and
+    do not affect this classification.
+    """
+    if status != "interrupted":
+        return False
+    blocking_codes = {
+        str(iss.get("code"))
+        for iss in report.get("issues", [])
+        if iss.get("severity") != "warning"
+    }
+    return blocking_codes == {"INTAKE_DROPS_REVIEW"}
 
 
 def evaluate_case_scores(outputs: dict[str, Any], ref: dict[str, Any]) -> dict[str, float]:
@@ -379,7 +399,10 @@ def evaluate_case_scores(outputs: dict[str, Any], ref: dict[str, Any]) -> dict[s
         }
 
     schema_ok = 1.0 if (isinstance(boq, dict) and isinstance(boq.get("items"), list) and "grand_total" in boq) else 0.0
-    math_ok = 1.0 if bool(report.get("math_passed", False)) else 0.0
+    drops_only = _solely_intake_drops_escalation(status, report)
+    # math_passed is False whenever any error issue exists, including the
+    # telemetry gate alone; solely-drops proves the arithmetic checks passed.
+    math_ok = 1.0 if (bool(report.get("math_passed", False)) or drops_only) else 0.0
     li = compute_line_item_metrics(boq.get("items", []), ref.get("expected_elements", []))
 
     ref_total = float(ref.get("expected_grand_total", 0.0))
@@ -390,8 +413,22 @@ def evaluate_case_scores(outputs: dict[str, Any], ref: dict[str, Any]) -> dict[s
     else:
         mape_score = 1.0 if status == "approved" else 0.0
 
-    first_pass = 1.0 if (status == "approved" and retries == 0 and bool(report.get("passed", False))) else 0.0
-    hitl_acc = 1.0 if status != "interrupted" else 0.0
+    # First-pass validator-ok: approved clean on first pass, OR correctly
+    # escalated to HITL solely by the intake-drops gate on first pass.
+    # Genuine validation failures (any other error code, retries, malformed
+    # BOQ) still count against the metric; threshold unchanged.
+    first_pass = (
+        1.0
+        if (
+            retries == 0
+            and (
+                (status == "approved" and bool(report.get("passed", False)))
+                or (drops_only and schema_ok == 1.0)
+            )
+        )
+        else 0.0
+    )
+    hitl_acc = 1.0 if (status != "interrupted" or drops_only) else 0.0
     return {
         "schema_validity": schema_ok,
         "math_accuracy": math_ok,

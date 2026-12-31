@@ -175,3 +175,45 @@ def test_go_no_go_flags_vram_breach() -> None:
     assert checks["agent_fallback_rate_ok"] is True
     assert checks["steady_vram_within_budget"] is True
     assert checks["vram_within_budget"] is False
+
+
+def test_first_pass_intake_drops_escalation_counts_as_validator_ok() -> None:
+    """Feature 011: correct INTAKE_DROPS_REVIEW escalation is not a validator failure."""
+    ref = {
+        "expects_hitl_interrupt": False,
+        "expected_elements": [{"category": "wall", "rate_code": "WALL-BRK-200", "quantity": 10.0}],
+        "expected_grand_total": 1000.0,
+    }
+    boq = {
+        "items": [{"category": "wall", "rate_code": "WALL-BRK-200", "quantity": 10.0}],
+        "grand_total": 1000.0,
+    }
+
+    def out(issues: list[dict], *, status: str = "interrupted", retries: int = 0) -> dict:
+        return {
+            "status": status,
+            "retry_count": retries,
+            "boq_draft": boq,
+            "validation_report": {"passed": False, "math_passed": False, "issues": issues},
+        }
+
+    drops = {"severity": "error", "code": "INTAKE_DROPS_REVIEW"}
+    warn = {"severity": "warning", "code": "HITL_EXCLUDED_NON_BILLABLE"}
+
+    # Solely the telemetry gate (warnings allowed): validator behaved correctly.
+    sc = evaluate_case_scores(out([drops, warn]), ref)
+    assert sc["first_pass_validator_ok"] == 1.0
+    assert sc["math_accuracy"] == 1.0
+    assert sc["hitl_escalation_accuracy"] == 1.0
+
+    # Genuine validation failure alongside drops still counts against.
+    genuine = {"severity": "error", "code": "TOTAL_MISMATCH"}
+    sc = evaluate_case_scores(out([drops, genuine]), ref)
+    assert sc["first_pass_validator_ok"] == 0.0
+    assert sc["math_accuracy"] == 0.0
+    assert sc["hitl_escalation_accuracy"] == 0.0
+
+    # Genuine failure alone, retries, and non-escalated drops all still fail.
+    assert evaluate_case_scores(out([genuine]), ref)["first_pass_validator_ok"] == 0.0
+    assert evaluate_case_scores(out([drops], retries=1), ref)["first_pass_validator_ok"] == 0.0
+    assert evaluate_case_scores(out([drops], status="failed"), ref)["first_pass_validator_ok"] == 0.0
