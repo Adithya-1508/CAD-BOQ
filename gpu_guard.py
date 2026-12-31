@@ -16,8 +16,9 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 
 import httpx
 from dotenv import load_dotenv
@@ -180,6 +181,80 @@ class JobRecord:
     client_id: str = "default"
 
 
+class GPUThreadSemaphore:
+    """Reentrant single-owner thread semaphore unifying ALL GPU work.
+
+    One instance (``gpu_guard.thread_semaphore``) is shared by LangServe
+    parse intake, queued BOQ jobs (held for the whole workflow thread) and
+    the workflow intake node, so parse-vs-job GPU work can never overlap on
+    the 4 GB card. Reentrant for the owning thread (job thread -> intake
+    node); async callers acquire under an explicit ``owner_key`` token and
+    the worker thread releases that token, so cancellation while *waiting*
+    holds nothing and cancellation while *running* leaves ownership with
+    the zombie thread until it exits.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._owner: Any = None
+        self._depth = 0
+
+    @staticmethod
+    def _key(owner_key: Any) -> Any:
+        return owner_key if owner_key is not None else ("thread", threading.get_ident())
+
+    def acquire(
+        self,
+        blocking: bool = True,
+        timeout: float | None = None,
+        *,
+        owner_key: Any = None,
+    ) -> bool:
+        key = self._key(owner_key)
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while self._owner is not None and self._owner != key:
+                if not blocking:
+                    return False
+                if deadline is None:
+                    self._cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._cond.wait(remaining)
+            self._owner = key
+            self._depth += 1
+            return True
+
+    def try_acquire(self, *, owner_key: Any = None) -> bool:
+        return self.acquire(blocking=False, owner_key=owner_key)
+
+    def release(self, *, owner_key: Any = None) -> bool:
+        key = self._key(owner_key)
+        with self._cond:
+            if self._owner != key or self._depth <= 0:
+                return False
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self._cond.notify_all()
+            return True
+
+    def locked(self) -> bool:
+        with self._cond:
+            return self._owner is not None
+
+    @contextmanager
+    def hold(self, timeout: float | None = None, *, owner_key: Any = None) -> Iterator[None]:
+        if not self.acquire(timeout=timeout, owner_key=owner_key):
+            raise TimeoutError("GPU semaphore not acquired within timeout")
+        try:
+            yield
+        finally:
+            self.release(owner_key=owner_key)
+
+
 @dataclass
 class _QueueItem:
     record: JobRecord
@@ -199,6 +274,8 @@ class GPUGuard:
         self.thread_to_job: dict[str, str] = {}
         self.active_resumes: set[str] = set()
         self._active_release: tuple[dict[str, bool], Callable[[], None]] | None = None
+        # Unified GPU exclusion across parse intake + jobs + intake node.
+        self.thread_semaphore = GPUThreadSemaphore()
         self._live_worker_threads: int = 0
         self._thread_lock = threading.Lock()
 
@@ -225,6 +302,11 @@ class GPUGuard:
         self._ensure_loop_primitives()
         assert self._semaphore is not None
         return self._semaphore
+
+    @property
+    def live_worker_threads(self) -> int:
+        with self._thread_lock:
+            return self._live_worker_threads
 
     @property
     def queue_depth(self) -> int:
@@ -396,6 +478,26 @@ class GPUGuard:
             self._live_worker_threads += 1
 
         def _runner() -> None:
+            # Hold the unified GPU thread semaphore for the whole job so a
+            # concurrent /parse intake can never overlap job GPU work. The
+            # workflow intake node re-enters on this same thread.
+            if not self.thread_semaphore.acquire(timeout=self._resolve_timeout_sec()):
+                exc = TimeoutError("GPU semaphore not acquired within job timeout")
+                if not fut.done():
+                    try:
+                        loop.call_soon_threadsafe(
+                            lambda e=exc: fut.set_exception(e) if not fut.done() else None
+                        )
+                    except RuntimeError:
+                        pass
+                with self._thread_lock:
+                    self._live_worker_threads = max(0, self._live_worker_threads - 1)
+                if release_cb is not None:
+                    try:
+                        loop.call_soon_threadsafe(release_cb)
+                    except RuntimeError:
+                        pass
+                return
             try:
                 res = fn(*args, **kwargs)
             except BaseException as exc:
@@ -415,6 +517,7 @@ class GPUGuard:
                     except RuntimeError:
                         pass
             finally:
+                self.thread_semaphore.release()
                 with self._thread_lock:
                     self._live_worker_threads = max(0, self._live_worker_threads - 1)
                 if release_cb is not None:
