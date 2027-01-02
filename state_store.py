@@ -24,7 +24,51 @@ load_dotenv()
 DEFAULT_STATE_DB_PATH = Path(os.getenv("BOQ_STATE_DB_PATH", "boq_state.db"))
 DEFAULT_CLIENT_ID = "default"
 OVERLAY_VERSION = "2"
-ENGINE_CODE_VERSION = "010.0"
+# Feature 011 (N-H7): bump on every engine/intake behaviour change; pre-011 cached
+# BOQs must never be served after the intake/validator fixes.
+ENGINE_CODE_VERSION = "011.0"
+
+# Env inputs that change intake/estimation output and therefore belong in the
+# cache key. Secrets are excluded; model/converter paths are included
+# because they change output (011 verifier repair).
+ENGINE_ENV_KEYS = (
+    "MAX_PDF_PAGES",
+    "PDF_TEXT_CHAR_BUDGET",
+    "OCR_TILE_DPI",
+    "OCR_MAX_IMAGE_DIM",
+    "OCR_SUBPROCESS_TIMEOUT_SEC",
+    "OCR_DEVICE",
+    "PADDLE_OCR_VERSION",
+    "ENABLE_YOLO_GPU",
+    "YOLO_DEVICE",
+    "MAX_EXTRACTED_ELEMENTS",
+    "MAX_EXPANDED_ENTITIES",
+    "MAX_BLOCK_RECURSION_DEPTH",
+    "DEFAULT_WALL_HEIGHT_M",
+    "DEFAULT_SNAP_TOLERANCE_MM",
+    "DWG_CONVERTER_TYPE",
+    "DWG_CONVERTER_PATH",
+    "YOLO_MODEL_PATH",
+    "OLLAMA_MODEL",
+    "OLLAMA_NUM_CTX",
+    "OLLAMA_NUM_BATCH",
+    "OLLAMA_INTAKE_NUM_PREDICT",
+    "DEEPAGENT_RECURSION_LIMIT",
+    "MAX_RETRIES",
+    # Validator HITL-gate thresholds: changing them changes whether a cached
+    # BOQ was auto-approved, so they belong in the cache key.
+    "NON_BILLABLE_INSERTS_BENIGN_MAX",
+    "NON_BILLABLE_GEOM_BENIGN_MAX",
+)
+
+
+def engine_env_fingerprint(env: dict[str, str] | None = None) -> dict[str, str | None]:
+    """Snapshot of output-affecting env inputs for the cache key (None = unset)."""
+    source = os.environ if env is None else env
+    return {
+        key: (str(source[key]).strip() if source.get(key) not in (None, "") else None)
+        for key in ENGINE_ENV_KEYS
+    }
 
 
 def _db_file(db_path: Path | str | None = None) -> Path:
@@ -196,6 +240,7 @@ def compute_cache_key(
     model_name: str = "",
     code_version: str = ENGINE_CODE_VERSION,
     partition_max_items: int = 12,
+    engine_env: dict[str, str | None] | None = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -214,6 +259,8 @@ def compute_cache_key(
             "model_name": str(model_name).strip(),
             "code_version": str(code_version),
             "partition_max_items": int(partition_max_items),
+            # Feature 011 (N-H7): hash engine inputs, not just the file.
+            "engine_env": engine_env_fingerprint() if engine_env is None else engine_env,
         },
         sort_keys=True,
         separators=(",", ":"),

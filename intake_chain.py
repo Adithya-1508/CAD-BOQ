@@ -36,7 +36,7 @@ import pymupdf
 from dotenv import load_dotenv
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import polygonize, unary_union
 from shapely.validation import make_valid
 
@@ -130,8 +130,45 @@ _NON_BILLABLE_BLOCK_TOKENS = frozenset(
 )
 
 
+# Feature 011 (N-H3): exact-token architectural evidence beats soft annotation
+# tokens (GRID/NOTES/SYMBOL/DIM/...); hard tokens never yield. HATCH is special:
+# a HATCH entity on a ROOM layer is room area, but pattern lines/INSERTs on a
+# HATCH layer (e.g. "wall-hatch") are drafting pattern, not billable geometry.
+_ARCHITECTURAL_LAYER_TOKENS = frozenset(
+    {
+        "WALL", "WALLS", "DOOR", "DOORS", "ROOM", "ROOMS", "CEIL", "CEILING",
+        "FLOOR", "FLR", "GLAZ", "GLAZING", "WIN", "WINDOW", "WINDOWS",
+        "PAREDE", "PAREDES", "MURO", "MUROS", "PUERTA", "PORTA", "ABERTURA",
+        "ABERTURAS", "JANELA", "VENTANA", "PISO", "PISOS", "APISO", "SUELO",
+        "TETO", "ATETO", "TECHO", "FORRO",
+    }
+)
+_HARD_NON_BILLABLE_LAYER_TOKENS = frozenset(
+    {"DEFPOINTS", "NPLT", "TTLB", "TITLE", "BORDER", "ANNO", "ANOT", "ANNOTATION", "PATT"}
+)
+_SOFT_NON_BILLABLE_LAYER_TOKENS = frozenset(
+    _NON_BILLABLE_ANNOTATION_LAYER_TOKENS - _HARD_NON_BILLABLE_LAYER_TOKENS - {"HATCH"}
+)
+_ARCH_LAYER_SUBSTRINGS = (
+    _WALL_LAYER_KEYWORDS + _ROOM_LAYER_KEYWORDS + _CEIL_LAYER_KEYWORDS
+    + _DOOR_LAYER_KEYWORDS + ("GLAZ", "WINDOW", "CEILING")
+)
+# Entity types handled outside _process_entity geometry branches (scale/schedules/text).
+_HANDLED_ELSEWHERE_ENTITY_TYPES = frozenset(
+    {"TEXT", "MTEXT", "DIMENSION", "ACAD_TABLE", "TABLE", "ATTRIB", "ATTDEF", "VERTEX", "SEQEND"}
+)
+
+
 def _is_excluded_geom_layer(layer_u: str) -> bool:
-    return layer_u == "DEFPOINTS" or any(tok in layer_u for tok in _EXCLUDED_GEOM_TOKENS)
+    if layer_u == "DEFPOINTS":
+        return True
+    if any(tok in layer_u for tok in ("ANNO", "TTLB", "NPLT", "-PATT", "_PATT")):
+        return True
+    # A-ROOM-HATCH / A-WALL-HATCH carry architectural evidence; the HATCH token
+    # alone must not exclude them (pattern-line filtering is entity-aware).
+    if "HATCH" in layer_u and not any(k in layer_u for k in _ARCH_LAYER_SUBSTRINGS):
+        return True
+    return False
 
 
 def _is_wall_layer(layer_u: str) -> bool:
@@ -591,6 +628,45 @@ def _tokenize_cad_name(text: str) -> set[str]:
     return set(re.findall(r"[A-Z0-9]+", s.upper()))
 
 
+def _has_architectural_evidence(layer: str, block_name: str | None = None) -> bool:
+    """Exact-token architectural evidence from layer and/or block name (011/N-H3)."""
+    if _tokenize_cad_name(layer) & _ARCHITECTURAL_LAYER_TOKENS:
+        return True
+    if block_name:
+        block_tokens = _tokenize_cad_name(block_name)
+        if block_tokens & _ARCHITECTURAL_LAYER_TOKENS:
+            return True
+        # Fixture blocks (sink/WC/LED) are billable even on annotation layers.
+        if block_tokens & {"WC", "BASIN", "SINK", "LED"}:
+            return True
+    return False
+
+
+def _is_hard_excluded_geometry(layer: str, etype: str) -> bool:
+    """Hard non-billable layer for a geometry entity; soft tokens handled separately."""
+    layer_u = layer.upper()
+    tokens = _tokenize_cad_name(layer)
+    if layer_u == "DEFPOINTS" or any(t in layer_u for t in ("ANNO", "TTLB", "NPLT", "-PATT", "_PATT")):
+        return True
+    hard = tokens & _HARD_NON_BILLABLE_LAYER_TOKENS
+    if hard:
+        # TITLE/BORDER INSERTs keep the historical NON_BILLABLE_INSERTS bucket.
+        if etype == "INSERT" and hard <= {"TITLE", "BORDER"}:
+            return False
+        return True
+    if "HATCH" in tokens:
+        if etype != "HATCH":
+            return True  # hatch-pattern lines/INSERTs, incl. "wall-hatch"
+        # HATCH allow-through is room/ceiling only: a wall-fill hatch
+        # (A-WALL-HATCH) is drafting pattern, not an unhandled drop.
+        room_ceil_tokens = {
+            "ROOM", "ROOMS", "FLR", "FLOOR", "PISO", "PISOS", "APISO", "SUELO",
+            "CEIL", "CEILING", "ATETO", "TETO", "TECHO", "FORRO",
+        }
+        return not (tokens & room_ceil_tokens)
+    return False
+
+
 def _infer_block_meta(block_name: str, layer: str) -> tuple[str, str]:
     tokens = _tokenize_cad_name(block_name) | _tokenize_cad_name(layer)
     # Evaluate fixture tokens before door modifiers so e.g. FIX-LED-PNL -> fixture/led_panel_18w.
@@ -829,6 +905,22 @@ def _closest_unit_name(ratio: float) -> tuple[str, float]:
     return "m", ratio
 
 
+def _standard_unit_for_ratio(ratio: float) -> tuple[str, float] | None:
+    """Standard unit within 1% of ratio, else None (011/N-H1 + verifier repair).
+
+    A consensus 1-5% off a standard unit is only *provisional* evidence --
+    snapping it to the standard would silently mis-scale every quantity by
+    up to 5% -- so it returns None and the caller escalates to human review
+    unless a known header corroborates it.
+    """
+    if ratio <= 0 or not math.isfinite(ratio):
+        return None
+    best_name, best_val = min(_UNIT_RATIO_TO_M, key=lambda kv: abs(ratio - kv[1]) / max(kv[1], 1e-9))
+    if abs(ratio - best_val) / max(best_val, 1e-9) <= 0.01:
+        return best_name, best_val
+    return None
+
+
 def _parse_dim_text_to_meters(
     text: str,
     default_unit_ratio: float,
@@ -922,6 +1014,8 @@ def _verify_dxf_scale(
             header_lfac = 1.0
 
     dim_ratios: list[float] = []
+    seen_dim_keys: set[tuple[Any, ...]] = set()
+    duplicate_dims = 0
     for ent in msp.query("DIMENSION"):
         try:
             # Feature 010 (#7): Only consider linear (0) and aligned (1) DIMENSION entities.
@@ -933,13 +1027,30 @@ def _verify_dxf_scale(
             if "ADSK_CONSTRAINTS" in dim_layer_u:
                 continue
             dtext = str(ent.dxf.text or "").strip()
-            p2 = getattr(ent.dxf, "defpoint2", None)
-            p3 = getattr(ent.dxf, "defpoint3", None)
-            raw_span = (
-                math.hypot(float(p3.x) - float(p2.x), float(p3.y) - float(p2.y))
-                if (p2 is not None and p3 is not None)
-                else float(ent.get_measurement() or 0.0)
+            # Feature 011 (N-H1): projected measurement, never Euclidean defpoint
+            # distance. A horizontal dim (0,0)->(3000,4000) measures 3000, not
+            # 5000; an aligned dim measures 5000 and its non-standard ratio is
+            # rejected below instead of poisoning scale_verified.
+            try:
+                raw_span = abs(float(ent.get_measurement() or 0.0))
+            except Exception:
+                continue
+            if raw_span <= 1e-6 or not math.isfinite(raw_span):
+                continue
+            # Exact copies of one dimension are one piece of evidence, not a
+            # consensus: dedupe on text/type/defpoints/measurement.
+            def _pt_key(attr: str, _ent=ent) -> tuple[float, float] | None:
+                pt = getattr(_ent.dxf, attr, None)
+                return (round(float(pt.x), 6), round(float(pt.y), 6)) if pt is not None else None
+
+            dim_key = (
+                dtext, dim_kind, _pt_key("defpoint"), _pt_key("defpoint2"),
+                _pt_key("defpoint3"), round(raw_span, 6),
             )
+            if dim_key in seen_dim_keys:
+                duplicate_dims += 1
+                continue
+            seen_dim_keys.add(dim_key)
             try:
                 ent_lfac = float(ent.get_dxf_attrib("dimlfac", header_lfac) or header_lfac)
                 dimlfac = abs(ent_lfac) if abs(ent_lfac) > 1e-6 else header_lfac
@@ -969,6 +1080,11 @@ def _verify_dxf_scale(
         except Exception:
             continue
 
+    if duplicate_dims:
+        warnings.append(
+            f"SCALE_DIM_DUPLICATES_IGNORED: ignored {duplicate_dims} exact duplicate DIMENSION "
+            "entit(ies); copies do not form a consensus."
+        )
     if not dim_ratios:
         return header_units, header_scale, (header_units != "unknown"), "header", candidates, warnings
 
@@ -1014,11 +1130,26 @@ def _verify_dxf_scale(
                 f"ratios (ignored {outliers_n} outlier(s))."
             )
 
-    u_name, u_val = _closest_unit_name(consensus)
+    standard = _standard_unit_for_ratio(consensus)
+    if standard is None:
+        # Non-standard ratio: corroborates a known header only if it agrees
+        # with it; otherwise provisional -- never verified, never overrides.
+        if header_units != "unknown" and abs(consensus - header_scale) / max(header_scale, 1e-9) <= 0.05:
+            return header_units, header_scale, True, "header", candidates, warnings
+        warnings.append(
+            f"SCALE_PROVISIONAL_NONSTANDARD_DIM: DIMENSION consensus ratio={consensus:.6f} m/unit "
+            f"matches no standard unit and disagrees with $INSUNITS={header_units}; "
+            "escalating to SCALE_UNKNOWN_REVIEW."
+        )
+        return "unknown", header_scale, False, "provisional_nonstandard_dim", candidates, warnings
+    u_name, u_val = standard
     if header_units == "unknown" or abs(u_val - header_scale) / max(header_scale, 1e-9) > 0.10:
         warnings.append(
-            f"SCALE_AUTO_NORMALIZED: {len(dim_ratios)} consistent DIMENSION entities indicate {u_name} "
-            f"(ratio={u_val}), overriding $INSUNITS={header_units}."
+            f"SCALE_AUTO_NORMALIZED: DIMENSION consensus ratio={consensus:.6f} m/unit "
+            f"({len(dim_ratios)} ratio(s) considered) matches standard unit {u_name} "
+            f"(ratio={u_val}); $INSUNITS={header_units} "
+            + ("is unset" if header_units == "unknown" else "disagrees")
+            + ", so the dimension-derived scale was applied pending human review."
         )
         return u_name, u_val, True, "dxf_dimension", candidates, warnings
 
@@ -1294,6 +1425,24 @@ def _parse_dxf_cpu(
             seen_hardening.add(msg)
             hardening_warnings.append(msg)
 
+    seen_soft_override: set[str] = set()
+
+    def _warn_soft_token_overridden(layer: str, block_name: str | None = None) -> None:
+        """Telemetry when architectural evidence overrides a soft token."""
+        soft = _tokenize_cad_name(layer) & _SOFT_NON_BILLABLE_LAYER_TOKENS
+        if not soft or not _has_architectural_evidence(layer, block_name):
+            return
+        key = f"{layer}|{block_name or ''}"
+        if key in seen_soft_override:
+            return
+        seen_soft_override.add(key)
+        _add_hardening_warning(
+            f"SOFT_NON_BILLABLE_TOKEN_OVERRIDDEN: layer='{layer}'"
+            + (f" block='{block_name}'" if block_name else "")
+            + f" soft token(s) {sorted(soft)} overridden by architectural "
+            "evidence; geometry extracted as billable."
+        )
+
     # Feature 006: XREF scan & PAPERSPACE layout isolation warning (MODELSPACE geometry only).
     for xw in _scan_dxf_xrefs(doc, path.parent):
         _add_hardening_warning(xw)
@@ -1333,6 +1482,8 @@ def _parse_dxf_cpu(
     skipped_insert_samples: set[str] = set()
     excluded_geom_count = 0
     excluded_geom_layers: set[str] = set()
+    unhandled_entities: dict[str, int] = {}
+    unhandled_layers: set[str] = set()
 
     def _process_polyline_geometry(
         pts: list[tuple[float, float]],
@@ -1434,6 +1585,30 @@ def _parse_dxf_cpu(
             )
         )
 
+    def _geometry_snapshot() -> tuple[Any, ...]:
+        # Complete over every geometry accumulator a polyline branch could
+        # mutate (walls/rooms/ceiling/curved/glazing today; door-swing arcs,
+        # block/opening counters and hatch rooms included so a future
+        # polyline mutation there can never read as "unhandled").
+        return (
+            len(raw_wall_segments),
+            len(explicit_rooms),
+            len(glazing_points),
+            round(sum(float(v["area"]) for v in ceiling_by_subtype.values()), 9),
+            round(sum(v[0] for v in curved_wall_len_by_subtype.values()), 9),
+            len(door_swing_arcs),
+            sum(block_counts.values()),
+            len(opening_points),
+            len(hatch_rooms),
+        )
+
+    def _count_unhandled(etype: str, layer: str, depth: int) -> None:
+        # Feature 011 (H4 residual): count unhandled entity types on any layer.
+        # Modelspace only: block-internal geometry is not dropped BOQ geometry.
+        if depth == 0 and etype not in _HANDLED_ELSEWHERE_ENTITY_TYPES:
+            unhandled_entities[etype] = unhandled_entities.get(etype, 0) + 1
+            unhandled_layers.add(layer)
+
     def _process_entity(
         ent: Any,
         *,
@@ -1442,6 +1617,7 @@ def _parse_dxf_cpu(
         inherited_layer: str | None = None,
     ) -> None:
         nonlocal expanded_block_count, expanded_entities_count, budget_capped, excluded_geom_count
+        nonlocal skipped_non_billable_inserts
         if depth > 0:
             expanded_entities_count += 1
             if expanded_entities_count > max_expanded_entities:
@@ -1467,22 +1643,45 @@ def _parse_dxf_cpu(
                     area_iden_texts.append((layer, cleaned))
             return
 
-        # Skip hatch-pattern, annotation, title-block, non-plot & defpoints layers for geometry
-        # (unless an explicit firm layer alias overrides classification).
-        if alias_hit is None and _is_excluded_geom_layer(layer_u):
-            if etype in _GEOM_ENTITY_TYPES:
+        # Feature 011 (N-H3): hard tokens / hatch-pattern layers always exclude;
+        # soft annotation tokens (GRID/NOTES/SYMBOL/DIM/...) yield to exact-token
+        # architectural evidence (A-WALL-GRID, DIM-WALL, A-ROOM-HATCH extract).
+        if alias_hit is None and _is_hard_excluded_geometry(layer, etype):
+            if etype == "INSERT" and (
+                layer_u == "DEFPOINTS" or any(t in layer_u for t in ("ANNO", "NPLT"))
+            ):
+                # Real blocks on DEFPOINTS/ANNO/NPLT count as skipped
+                # non-billable INSERTs, but internal AutoCAD anonymous
+                # blocks (*D/*X/*T) are silently skipped first.
+                bname = str(ent.dxf.name)
+                if not bname.upper().startswith(("*D", "*X", "*T")):
+                    skipped_non_billable_inserts += 1
+                    skipped_insert_layers.add(layer)
+                    if len(skipped_insert_samples) < 12:
+                        skipped_insert_samples.add(f"{bname}@{layer}")
+            elif etype in _GEOM_ENTITY_TYPES:
                 excluded_geom_count += 1
                 excluded_geom_layers.add(layer)
+            # else: annotation entity (POINT/LEADER/...) on a hard-excluded
+            # layer is definitionally non-billable -- drop silently, never
+            # UNHANDLED_ENTITIES_DROPPED gating a valid DXF.
             return
         if (
             alias_hit is None
             and etype != "INSERT"
             and etype in _GEOM_ENTITY_TYPES
-            and (_tokenize_cad_name(layer) & _NON_BILLABLE_ANNOTATION_LAYER_TOKENS)
+            and (_tokenize_cad_name(layer) & _SOFT_NON_BILLABLE_LAYER_TOKENS)
+            and not _has_architectural_evidence(layer)
         ):
             excluded_geom_count += 1
             excluded_geom_layers.add(layer)
             return
+        # Soft-token telemetry only after hard/soft exclusion checks, so it
+        # never claims extraction for geometry that was excluded above
+        # (e.g. A-WALL-ANNO-GRID). INSERTs warn in their branch, after the
+        # TITLE/BORDER check.
+        if alias_hit is None and etype != "INSERT":
+            _warn_soft_token_overridden(layer)
 
         if etype == "LINE":
             s, e = ent.dxf.start, ent.dxf.end
@@ -1504,6 +1703,8 @@ def _parse_dxf_cpu(
             elif alias_hit is None and _is_glazing_layer(layer_u):
                 mid = (0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]))
                 glazing_points.append((mid[0], mid[1], layer))
+            else:
+                _count_unhandled(etype, layer, depth)
 
         elif etype == "ARC":
             arc_len_m, rad_m, delta_deg = _arc_entity_length(ent, scale)
@@ -1518,6 +1719,8 @@ def _parse_dxf_cpu(
                 if 0.55 <= rad_m <= 1.50 and 65.0 <= delta_deg <= 115.0:
                     c = ent.dxf.center
                     door_swing_arcs.append((float(c.x) * scale, float(c.y) * scale, rad_m, layer))
+            else:
+                _count_unhandled(etype, layer, depth)
 
         elif etype == "SPLINE":
             if (alias_hit is not None and alias_hit["category"] == "wall") or (
@@ -1546,12 +1749,17 @@ def _parse_dxf_cpu(
                     _add_hardening_warning(
                         f"SPLINE_FLATTEN_FAILED: layer='{layer}' skipped ({type(exc).__name__}: {exc})."
                     )
+            else:
+                _count_unhandled(etype, layer, depth)
 
         elif etype == "LWPOLYLINE":
             raw_xyb = list(ent.get_points("xyb"))
             pts = [(float(p[0]) * scale, float(p[1]) * scale) for p in raw_xyb]
             bulges = [float(p[2]) for p in raw_xyb]
+            _before = _geometry_snapshot()
             _process_polyline_geometry(pts, bulges, bool(ent.closed), layer, layer_u, alias_hit)
+            if _geometry_snapshot() == _before:
+                _count_unhandled(etype, layer, depth)
 
         elif etype == "POLYLINE":
             # Feature 010 (H4): Extract legacy old-style DXF POLYLINE entities alongside LWPOLYLINE.
@@ -1559,19 +1767,25 @@ def _parse_dxf_cpu(
                 verts = list(ent.vertices)
                 pts = [(float(v.dxf.location.x) * scale, float(v.dxf.location.y) * scale) for v in verts]
                 bulges = [float(getattr(v.dxf, "bulge", 0.0) or 0.0) for v in verts]
+                _before = _geometry_snapshot()
                 _process_polyline_geometry(pts, bulges, bool(getattr(ent, "is_closed", False)), layer, layer_u, alias_hit)
+                if _geometry_snapshot() == _before:
+                    _count_unhandled(etype, layer, depth)
             except Exception as exc:
                 _add_hardening_warning(
                     f"POLYLINE_PARSE_FAILED: layer='{layer}' skipped ({type(exc).__name__}: {exc})."
                 )
 
         elif etype in {"CIRCLE", "ELLIPSE"}:
-            # Feature 010 (H4): Explicitly count unsupported curved entities dropped on wall layers.
+            # Feature 010 (H4) + 011: count unsupported curved entities on wall
+            # layers, and on any other layer too (e.g. CIRCLE on A-ROOM).
             if (alias_hit is not None and alias_hit["category"] == "wall") or (
                 alias_hit is None and _is_wall_layer(layer_u)
             ):
                 dropped_wall_entities[etype] = dropped_wall_entities.get(etype, 0) + 1
                 dropped_wall_layers.add(layer)
+            else:
+                _count_unhandled(etype, layer, depth)
 
         elif etype == "HATCH":
             is_room_hatch = (
@@ -1582,26 +1796,62 @@ def _parse_dxf_cpu(
                 h_cat = alias_hit["category"] if alias_hit is not None else "room"
                 h_sub = alias_hit["subtype"] if alias_hit is not None else "vitrified_tile_flooring"
                 h_prov = f"alias:{alias_hit['layer_pattern']}" if alias_hit is not None else ""
-                for hp in _extract_hatch_polygons(ent, scale):
+                _hatch_polys = _extract_hatch_polygons(ent, scale)
+                if not _hatch_polys:
+                    _count_unhandled(etype, layer, depth)
+                for hp in _hatch_polys:
                     hatch_rooms.append((layer, hp, h_cat, h_sub, h_prov))
                     if h_prov and h_prov not in room_alias_provenance:
                         room_alias_provenance.append(h_prov)
+            elif (alias_hit is not None and alias_hit["category"] == "ceiling") or (
+                alias_hit is None and _is_ceil_layer(layer_u)
+            ):
+                # Ceiling hatch (A-CEIL-HATCH) is ceiling area, mirroring the
+                # closed-ceiling-polyline path.
+                c_sub = alias_hit["subtype"] if alias_hit is not None else "acoustic_grid_ceiling"
+                c_prov = f"alias:{alias_hit['layer_pattern']}" if alias_hit is not None else ""
+                _hatch_polys = _extract_hatch_polygons(ent, scale)
+                if not _hatch_polys:
+                    _count_unhandled(etype, layer, depth)
+                for hp in _hatch_polys:
+                    c_info = ceiling_by_subtype.setdefault(
+                        c_sub, {"area": 0.0, "layer": layer, "provs": []}
+                    )
+                    c_info["area"] += float(hp.area)
+                    if c_prov and c_prov not in c_info["provs"]:
+                        c_info["provs"].append(c_prov)
+                    if c_prov and c_prov not in ceiling_alias_provenance:
+                        ceiling_alias_provenance.append(c_prov)
+            else:
+                _count_unhandled(etype, layer, depth)
 
         elif etype == "INSERT":
-            nonlocal skipped_non_billable_inserts
             bname = str(ent.dxf.name)
             bname_u = bname.upper()
             # Locked C5: skip internal AutoCAD dimension/hatch/table anonymous blocks.
             if bname_u.startswith(("*D", "*X", "*T")):
                 return
-            # Skip non-billable annotation/drafting-layer INSERTs (unless overridden by a firm alias).
+            # Skip non-billable annotation INSERTs unless architectural evidence
+            # wins: a DOOR block on A-SYMBOL (or A-DOOR-NOTES) still extracts.
+            # TITLE/BORDER layers never yield.
             layer_tokens = _tokenize_cad_name(layer)
-            if alias_hit is None and (layer_tokens & _NON_BILLABLE_ANNOTATION_LAYER_TOKENS):
+            if alias_hit is None and (
+                (layer_tokens & {"TITLE", "BORDER"})
+                or (
+                    (layer_tokens & _SOFT_NON_BILLABLE_LAYER_TOKENS)
+                    and not _has_architectural_evidence(layer, bname)
+                    and _infer_block_meta(bname, layer)[0] == "other"
+                )
+            ):
                 skipped_non_billable_inserts += 1
                 skipped_insert_layers.add(layer)
                 if len(skipped_insert_samples) < 12:
                     skipped_insert_samples.add(f"{bname}@{layer}")
                 return
+            # Soft-token telemetry only once the INSERT is known to extract
+            # (never for anonymous/TITLE/BORDER/soft-excluded INSERTs).
+            if alias_hit is None:
+                _warn_soft_token_overridden(layer, bname)
             # Feature 006: Guard cycles and recursively expand composite/nested INSERT blocks via virtual_entities().
             if bname_u in visited_blocks:
                 _add_hardening_warning(f"BLOCK_CYCLE_DETECTED: circular reference to '{bname}' skipped.")
@@ -1762,6 +2012,10 @@ def _parse_dxf_cpu(
             key = (cat, sub, layer, sched_tag, round(width_m, 4) if width_m else None, round(height_m, 4) if height_m else None)
             block_counts[key] = block_counts.get(key, 0) + 1
 
+        else:
+            # MLINE/SOLID/3DFACE/REGION/IMAGE/... on any layer (011/H4).
+            _count_unhandled(etype, layer, depth)
+
     for ent in msp:
         _process_entity(ent, depth=0, visited_blocks=frozenset())
 
@@ -1786,6 +2040,13 @@ def _parse_dxf_cpu(
             f"UNSUPPORTED_WALL_ENTITIES_DROPPED: dropped {sum(dropped_wall_entities.values())} unsupported "
             f"wall-layer entity(ies) ({counts_str}) on layer(s) {sorted(dropped_wall_layers)}; "
             "verify curved/circular walls manually."
+        )
+    if unhandled_entities:
+        counts_str = ", ".join(f"{k}={v}" for k, v in sorted(unhandled_entities.items()))
+        _add_hardening_warning(
+            f"UNHANDLED_ENTITIES_DROPPED: dropped {sum(unhandled_entities.values())} unhandled "
+            f"entity(ies) ({counts_str}) on layer(s) {sorted(unhandled_layers)[:10]}; "
+            "verify manually whether they carry billable geometry."
         )
 
     # Feature 002/009: CPU shapely snapping, hole subtraction, overlap unary_union & alias subtype preservation.
@@ -2029,7 +2290,7 @@ def _parse_dxf_cpu(
                 quantity=clg_val,
                 unit="m2",
                 dimensions_note=(
-                    "Closed ceiling polyline"
+                    "Closed ceiling polygon (polyline/hatch)"
                     + (f" | {', '.join(c_provs)}" if c_provs else "")
                 ),
                 confidence=0.93,
@@ -2348,7 +2609,12 @@ def _detect_pdf_scale_anchors(text: str, image_paths: list[str]) -> list[ScaleCa
 
 
 def _compute_page_raster_coverage(page: Any) -> tuple[int, float]:
-    """Return (embedded_image_count, max_image_coverage_ratio) clamped to [0.0, 1.0]."""
+    """Return (embedded_image_count, union_raster_coverage_ratio) in [0.0, 1.0].
+
+    Feature 011 (N-H2): union of all clipped image rects, not the max single
+    rect -- two 0.30 tiles covering 0.60 of the page are a scanned plan.
+    Overlapping placements are counted once via shapely unary_union.
+    """
     imgs = page.get_images(full=True) or []
     img_count = len(imgs)
     if img_count == 0:
@@ -2357,7 +2623,7 @@ def _compute_page_raster_coverage(page: Any) -> tuple[int, float]:
     page_area = float(page_rect.width) * float(page_rect.height)
     if page_area <= 0.0:
         return img_count, 0.0
-    max_cov = 0.0
+    rect_polys: list[Any] = []
     seen_xrefs: set[int] = set()
     for img in imgs:
         try:
@@ -2374,14 +2640,15 @@ def _compute_page_raster_coverage(page: Any) -> tuple[int, float]:
         for r in rects:
             try:
                 clipped = r & page_rect
-                r_area = max(0.0, float(clipped.width)) * max(0.0, float(clipped.height))
+                x0, y0, x1, y1 = float(clipped.x0), float(clipped.y0), float(clipped.x1), float(clipped.y1)
             except Exception:
-                r_area = max(0.0, float(r.width)) * max(0.0, float(r.height))
-            if r_area > 0.0:
-                cov = min(1.0, r_area / page_area)
-                if cov > max_cov:
-                    max_cov = cov
-    return img_count, round(max_cov, 4)
+                x0, y0, x1, y1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+            if x1 > x0 and y1 > y0:
+                rect_polys.append(box(x0, y0, x1, y1))
+    if not rect_polys:
+        return img_count, 0.0
+    union_area = float(unary_union(rect_polys).area)
+    return img_count, round(min(1.0, union_area / page_area), 4)
 
 
 def _parse_pdf_cpu(
@@ -2401,7 +2668,8 @@ def _parse_pdf_cpu(
     drawings_count = 0
     has_embedded_images = False
     total_embedded_image_count = 0
-    max_image_coverage = 0.0
+    max_image_coverage = 0.0  # union coverage (011); key kept for compatibility
+    page_skip_warnings: list[str] = []
     tmp_dir = Path(".cache_renders")
 
     total_pages = len(doc)
@@ -2412,23 +2680,32 @@ def _parse_pdf_cpu(
         if page_text:
             texts.append(page_text)
         drawings_count += len(page.get_drawings())
-        img_count, page_max_cov = _compute_page_raster_coverage(page)
+        img_count, page_union_cov = _compute_page_raster_coverage(page)
         total_embedded_image_count += img_count
-        if page_max_cov > max_image_coverage:
-            max_image_coverage = page_max_cov
+        if page_union_cov > max_image_coverage:
+            max_image_coverage = page_union_cov
         page_has_imgs = img_count > 0
         if page_has_imgs:
             has_embedded_images = True
         page_is_raster = len(page_text) < 25 and page_has_imgs
+        # Feature 011 (N-H2): close the 25-99 char gap -- any page with real
+        # embedded text plus a large raster is hybrid and gets OCR.
         page_is_hybrid = (
-            len(page_text) >= 100
+            len(page_text) >= 25
             and page_has_imgs
-            and page_max_cov >= HYBRID_RASTER_COVERAGE_THRESHOLD
+            and page_union_cov >= HYBRID_RASTER_COVERAGE_THRESHOLD
         )
         if page_is_raster:
             raster_page_indices.append(page_idx)
         elif page_is_hybrid:
             hybrid_page_indices.append(page_idx)
+        elif page_has_imgs:
+            # Warn on every OCR-skip path (small logo/stamp below threshold).
+            page_skip_warnings.append(
+                f"PDF_OCR_SKIPPED_PAGE: page {page_idx + 1} has {img_count} embedded image(s) with "
+                f"union raster coverage {page_union_cov:.2f} < {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f} "
+                f"and {len(page_text)} embedded text chars; CPU PaddleOCR skipped for this page."
+            )
         if (
             page_is_raster
             or page_is_hybrid
@@ -2453,7 +2730,7 @@ def _parse_pdf_cpu(
 
     units_detected = _detect_pdf_units_strict(joined_text)
 
-    warnings: list[str] = []
+    warnings: list[str] = list(page_skip_warnings)
     if total_pages > page_count:
         warnings.append(
             f"PDF_PAGE_CAP_EXCEEDED: PDF has {total_pages} pages; processed first {page_count} page(s) "
@@ -2510,6 +2787,7 @@ def _parse_pdf_cpu(
         "hybrid_page_indices": hybrid_page_indices,
         "embedded_image_count": total_embedded_image_count,
         "max_image_coverage": max_image_coverage,
+        "union_image_coverage": max_image_coverage,
         "warnings": warnings,
     }
 
@@ -2842,6 +3120,9 @@ def _run_tiled_paddleocr_cpu(
                     raw_lines.extend(_run_ocr_on_path(ocr, img))
         except Exception as exc:
             logger.warning("PaddleOCR(CPU) step skipped (non-fatal): %s", exc)
+            _LAST_OCR_WARNINGS.append(
+                f"OCR_CRASHED: in-process PaddleOCR failed ({type(exc).__name__}: {exc})."
+            )
         return _dedupe_ocr_lines(raw_lines)[:60]
 
     lines, ocr_warnings = _run_paddleocr_subprocess(image_paths, tile_enabled=tile_enabled)
@@ -2905,57 +3186,107 @@ def run_sequential_vision_and_ocr(data: dict[str, Any]) -> dict[str, Any]:
     yolo_notes: list[str] = []
     ocr_lines: list[str] = []
 
+    hybrid_ocr_triggered = False
     if data.get("run_vision"):
         if images:
             yolo_notes = _run_yolo_sequential(images)
         pdf_text_len = len(str(data.get("pdf_text") or "").strip())
         embedded_image_count = int(data.get("embedded_image_count", 0) or 0)
-        max_image_coverage = float(data.get("max_image_coverage", 0.0) or 0.0)
+        # Union raster coverage (011/N-H2); max_image_coverage kept as alias.
+        coverage = float(
+            data.get("union_image_coverage", data.get("max_image_coverage", 0.0)) or 0.0
+        )
         raster_idxs = list(data.get("raster_page_indices") or [])
         hybrid_idxs = list(data.get("hybrid_page_indices") or [])
-        if data.get("drawing_type") == "pdf_raster":
+        drawing_type = str(data.get("drawing_type") or "")
+        ocr_targets: list[str] = []
+        use_tiling = False
+
+        def _warn_once(msg: str) -> None:
+            if msg not in data["warnings"]:
+                data["warnings"].append(msg)
+
+        if drawing_type == "pdf_raster":
             ocr_targets = images
             use_tiling = True
+            if not ocr_targets:
+                _warn_once(
+                    "OCR_SKIPPED_NO_RENDER: raster PDF has no rendered page image; "
+                    "CPU PaddleOCR skipped and scale downgraded."
+                )
+                data["scale_verified"] = False
         elif raster_idxs or hybrid_idxs:
-            # On mixed/hybrid PDFs, run CPU OCR on raster and high-coverage hybrid pages only.
+            # Exact page->render mapping (int or JSON-string keys); positional
+            # fallback only for legacy payloads without a page map, so a sparse
+            # render list can never OCR the wrong page while claiming hybrid.
             target_idxs = sorted(set(raster_idxs) | set(hybrid_idxs))
-            ocr_targets = []
+            missing_idxs: list[int] = []
             for idx in target_idxs:
-                if idx in page_rendered_images:
-                    ocr_targets.append(page_rendered_images[idx])
-                elif 0 <= idx < len(images):
+                rendered = page_rendered_images.get(idx, page_rendered_images.get(str(idx)))  # type: ignore[arg-type]
+                if rendered:
+                    ocr_targets.append(rendered)
+                elif not page_rendered_images and 0 <= idx < len(images):
                     ocr_targets.append(images[idx])
+                else:
+                    missing_idxs.append(idx)
             use_tiling = True
             if hybrid_idxs:
-                msg = (
-                    f"HYBRID_PDF_OCR_TRIGGERED: detected embedded raster coverage {max_image_coverage:.2f} "
+                hybrid_ocr_triggered = True
+                _warn_once(
+                    f"HYBRID_PDF_OCR_TRIGGERED: detected embedded raster union coverage {coverage:.2f} "
                     f"(>= {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f}) alongside {pdf_text_len} embedded text chars "
                     f"on page(s) {[i + 1 for i in hybrid_idxs]}; running CPU PaddleOCR."
                 )
-                if msg not in data["warnings"]:
-                    data["warnings"].append(msg)
-        elif data.get("drawing_type") == "pdf_vector" and pdf_text_len >= 100:
-            if embedded_image_count == 0 or max_image_coverage < HYBRID_RASTER_COVERAGE_THRESHOLD:
-                # Pure vector PDF or vector PDF with small logo/stamp (< 0.35 coverage); skip CPU OCR.
-                ocr_targets = []
-                use_tiling = False
-                msg = (
-                    f"VECTOR_PDF_OCR_SKIPPED: skipped CPU PaddleOCR on vector PDF "
-                    f"({pdf_text_len} embedded text chars, {embedded_image_count} image(s), "
-                    f"max_coverage={max_image_coverage:.2f} < {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f})."
+            if missing_idxs:
+                _warn_once(
+                    f"OCR_TARGET_MISSING: no rendered image for page(s) {[i + 1 for i in missing_idxs]}; "
+                    "CPU PaddleOCR skipped for those page(s)."
                 )
-                if msg not in data["warnings"]:
-                    data["warnings"].append(msg)
-            else:
-                ocr_targets = images
-                use_tiling = True
-                msg = (
-                    f"HYBRID_PDF_OCR_TRIGGERED: detected embedded raster coverage {max_image_coverage:.2f} "
-                    f"(>= {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f}) alongside {pdf_text_len} embedded text chars; "
-                    "running CPU PaddleOCR."
+                if hybrid_idxs:
+                    data["scale_verified"] = False
+        elif (
+            drawing_type == "pdf_vector"
+            and pdf_text_len >= 25
+            and embedded_image_count > 0
+            and coverage >= HYBRID_RASTER_COVERAGE_THRESHOLD
+        ):
+            # 25-99 char gap closed (011/N-H2) even for payloads without page indices.
+            hybrid_ocr_triggered = True
+            ocr_targets = images
+            use_tiling = True
+            _warn_once(
+                f"HYBRID_PDF_OCR_TRIGGERED: detected embedded raster union coverage {coverage:.2f} "
+                f"(>= {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f}) alongside {pdf_text_len} embedded text chars; "
+                "running CPU PaddleOCR."
+            )
+            if not ocr_targets:
+                _warn_once(
+                    "HYBRID_OCR_SKIPPED_NO_RENDER: hybrid PDF has no rendered page image; "
+                    "CPU PaddleOCR skipped and scale downgraded."
                 )
-                if msg not in data["warnings"]:
-                    data["warnings"].append(msg)
+                data["scale_verified"] = False
+        elif drawing_type == "pdf_vector" and pdf_text_len >= 25:
+            # Pure vector, or vector with small logo/stamp: skip, but always warn.
+            _warn_once(
+                f"VECTOR_PDF_OCR_SKIPPED: skipped CPU PaddleOCR on vector PDF "
+                f"({pdf_text_len} embedded text chars, {embedded_image_count} image(s), "
+                f"union_coverage={coverage:.2f} < {HYBRID_RASTER_COVERAGE_THRESHOLD:.2f})."
+            )
+        elif drawing_type.startswith("pdf"):
+            # Short-text PDF: OCR the rendered page(s) if any, else warn the skip.
+            ocr_targets = images
+            use_tiling = False
+            if not ocr_targets:
+                # Distinct gating code: with <25 text chars and no render,
+                # OCR was the only evidence path -- never the benign
+                # zero-image VECTOR_PDF_OCR_SKIPPED.
+                _warn_once(
+                    f"OCR_SKIPPED_NO_RENDER: short-text PDF ({pdf_text_len} embedded "
+                    f"text chars, {embedded_image_count} image(s), "
+                    f"union_coverage={coverage:.2f}) has no rendered page image; "
+                    "CPU PaddleOCR skipped and scale downgraded."
+                )
+                data["scale_verified"] = False
         else:
             ocr_targets = images
             use_tiling = False
@@ -2992,12 +3323,31 @@ def run_sequential_vision_and_ocr(data: dict[str, Any]) -> dict[str, Any]:
             data["scale_factor_to_m"] = 0.001 if ocr_units == "mm" else 1.0
             data["scale_verified"] = True
             data["scale_source"] = "ocr_text"
-    elif data.get("drawing_type") == "pdf_raster" and any(
-        w.startswith(("OCR_SUBPROCESS_CRASHED", "OCR_SUBPROCESS_TIMEOUT")) for w in data["warnings"]
+    # Independent if, never elif: partial multi-page OCR (page-1 text plus a
+    # page-2 crash) must still downgrade, and a crash wins over any
+    # OCR-text units upgrade above.
+    if any(
+        w.startswith(("OCR_SUBPROCESS_CRASHED", "OCR_SUBPROCESS_TIMEOUT", "OCR_CRASHED"))
+        for w in data["warnings"]
+    ) and (
+        data.get("drawing_type") == "pdf_raster"
+        or hybrid_ocr_triggered
+        or bool(data.get("hybrid_page_indices"))
     ):
-        data["units_detected"] = "unknown"
+        # OCR crash downgrades raster AND hybrid scale (011/N-H2): embedded
+        # title-block text alone must not keep a scanned plan "verified".
         data["scale_verified"] = False
-        data["scale_source"] = "ocr_failed"
+        if data.get("drawing_type") == "pdf_raster":
+            data["units_detected"] = "unknown"
+            data["scale_source"] = "ocr_failed"
+        else:
+            data["scale_source"] = "ocr_failed_hybrid"
+            msg = (
+                "HYBRID_OCR_FAILED_DOWNGRADED: CPU PaddleOCR failed on hybrid page(s); "
+                "scale_verified downgraded pending human review."
+            )
+            if msg not in data["warnings"]:
+                data["warnings"].append(msg)
 
     return {
         **data,

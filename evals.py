@@ -350,9 +350,32 @@ def _extract_hitl_codes(outputs: dict[str, Any]) -> list[str]:
     codes = {
         str(iss.get("code"))
         for iss in report.get("issues", [])
-        if iss.get("code") in {"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW"}
+        if iss.get("code") in {"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW", "INTAKE_DROPS_REVIEW"}
     }
     return sorted(codes)
+
+
+def _solely_intake_drops_escalation(status: str, report: dict[str, Any]) -> bool:
+    """True when HITL escalation is solely the feature-011 telemetry gate.
+
+    INTAKE_DROPS_REVIEW means the validator correctly refused to auto-approve
+    a BOQ whose intake dropped/skipped geometry or OCR, or reported a
+    scale/dimension anomaly. That is the gate working, not a validator
+    failure: every other deterministic check passed (any genuine failure
+    would add its own error issue and break the "solely" condition).
+    Warning-severity issues do not block approval and do not affect this
+    classification. Callers must additionally gate this allowance on the
+    ground-truth ``allows_intake_drops_review`` flag, so an unexpected
+    escalation on a case that should approve clean is never excused.
+    """
+    if status != "interrupted":
+        return False
+    blocking_codes = {
+        str(iss.get("code"))
+        for iss in report.get("issues", [])
+        if iss.get("severity") != "warning"
+    }
+    return blocking_codes == {"INTAKE_DROPS_REVIEW"}
 
 
 def evaluate_case_scores(outputs: dict[str, Any], ref: dict[str, Any]) -> dict[str, float]:
@@ -379,7 +402,15 @@ def evaluate_case_scores(outputs: dict[str, Any], ref: dict[str, Any]) -> dict[s
         }
 
     schema_ok = 1.0 if (isinstance(boq, dict) and isinstance(boq.get("items"), list) and "grand_total" in boq) else 0.0
-    math_ok = 1.0 if bool(report.get("math_passed", False)) else 0.0
+    # Drops-only allowance only where ground truth says this case
+    # legitimately escalates (allows_intake_drops_review); elsewhere a
+    # solely-drops interruption is an unexpected escalation and scores 0.
+    drops_only = _solely_intake_drops_escalation(status, report) and bool(
+        ref.get("allows_intake_drops_review", False)
+    )
+    # math_passed is False whenever any error issue exists, including the
+    # telemetry gate alone; solely-drops proves the arithmetic checks passed.
+    math_ok = 1.0 if (bool(report.get("math_passed", False)) or drops_only) else 0.0
     li = compute_line_item_metrics(boq.get("items", []), ref.get("expected_elements", []))
 
     ref_total = float(ref.get("expected_grand_total", 0.0))
@@ -388,10 +419,26 @@ def evaluate_case_scores(outputs: dict[str, Any], ref: dict[str, Any]) -> dict[s
         err = abs(pred_total - ref_total) / ref_total
         mape_score = round(max(0.0, 1.0 - err), 4)
     else:
-        mape_score = 1.0 if status == "approved" else 0.0
+        # Consistent with first-pass/hitl/math: a flagged drops-only
+        # escalation is accepted here too, not just clean approval.
+        mape_score = 1.0 if (status == "approved" or drops_only) else 0.0
 
-    first_pass = 1.0 if (status == "approved" and retries == 0 and bool(report.get("passed", False))) else 0.0
-    hitl_acc = 1.0 if status != "interrupted" else 0.0
+    # First-pass validator-ok: approved clean on first pass, OR correctly
+    # escalated to HITL solely by the intake-drops gate on first pass.
+    # Genuine validation failures (any other error code, retries, malformed
+    # BOQ) still count against the metric; threshold unchanged.
+    first_pass = (
+        1.0
+        if (
+            retries == 0
+            and (
+                (status == "approved" and bool(report.get("passed", False)))
+                or (drops_only and schema_ok == 1.0)
+            )
+        )
+        else 0.0
+    )
+    hitl_acc = 1.0 if (status != "interrupted" or drops_only) else 0.0
     return {
         "schema_validity": schema_ok,
         "math_accuracy": math_ok,
@@ -497,6 +544,9 @@ def _load_examples(subset: str = "all") -> list[dict[str, Any]]:
                     "expected_subtotal": float(meta.get("expected_subtotal", 0.0)),
                     "expected_grand_total": float(meta.get("expected_grand_total", 0.0)),
                     "expects_hitl_interrupt": bool(meta.get("expects_hitl_interrupt", False)),
+                    "allows_intake_drops_review": bool(
+                        meta.get("allows_intake_drops_review", False)
+                    ),
                     "expected_hitl_codes": meta.get("expected_hitl_codes", []),
                     "expected_max_retries": int(meta.get("expected_max_retries", 2)),
                     "expected_min_elements": meta.get("expected_min_elements"),

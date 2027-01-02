@@ -122,9 +122,13 @@ export class HitlDrawer {
     const hasScaleIssue = issueCodes.has("SCALE_UNKNOWN_REVIEW");
     const hasCatalogIssue = issueCodes.has("CATALOG_MISS_REVIEW") || (job.unresolved_elements || []).length > 0;
     const hasNoElementsIssue = issueCodes.has("NO_ELEMENTS_REVIEW");
-    const invWarnings = (job.raw_inventory && Array.isArray(job.raw_inventory.warnings))
-      ? job.raw_inventory.warnings
-      : [];
+    // raw_inventory.warnings and intake_warnings carry the same warnings
+    // (011 telemetry propagation); dedupe so each renders exactly once.
+    const invWarnings = Array.from(new Set([
+      ...((job.raw_inventory && Array.isArray(job.raw_inventory.warnings)) ? job.raw_inventory.warnings : []),
+      ...(Array.isArray(job.intake_warnings) ? job.intake_warnings : []),
+      ...(Array.isArray(job.warnings) ? job.warnings : []),
+    ].map(String)));
     const hasPdfTimeout = invWarnings.some((w) => String(w).startsWith("PDF_LLM_TIMEOUT"));
     const hasOcrTimeout = invWarnings.some((w) => {
       const s = String(w);
@@ -160,6 +164,12 @@ export class HitlDrawer {
       issCard.appendChild(ul);
     } else {
       issCard.appendChild(makeEl("div", "field-meta", "Thread paused before human_approval."));
+    }
+    if (invWarnings.length > 0) {
+      issCard.appendChild(makeEl("div", "hitl-card-title", `Intake Warnings (${invWarnings.length}) — dropped/skipped geometry must be reviewed`));
+      const wul = makeEl("ul", "issue-list intake-warnings");
+      for (const w of invWarnings) wul.appendChild(makeEl("li", "", String(w)));
+      issCard.appendChild(wul);
     }
     this.bodyEl.appendChild(issCard);
 

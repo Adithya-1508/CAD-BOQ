@@ -111,7 +111,8 @@ class RawCADInventory(BaseModel):
     file_path: str
     drawing_type: Literal["dxf", "pdf_vector", "pdf_raster"]
     units_detected: Literal["mm", "cm", "m", "ft", "in", "unknown"] = "m"
-    scale_factor_to_m: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    # Feature 011: bounded so a poisoned scale can never yield inf/huge quantities.
+    scale_factor_to_m: float = Field(default=1.0, ge=1e-9, le=1e3, allow_inf_nan=False)
     elements: list[ExtractedElement] = Field(default_factory=list)
     ocr_notes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -321,6 +322,8 @@ class ValidationReport(BaseModel):
     recomputed_subtotal: float = 0.0
     recomputed_grand_total: float = 0.0
     audit_summary: str = ""
+    # Feature 011 (N-H4): intake drop/collapse/OCR-skip telemetry, rendered in HITL drawer.
+    intake_warnings: list[str] = Field(default_factory=list)
 
 
 class LayerAlias(BaseModel):
@@ -402,16 +405,42 @@ class HumanDecision(BaseModel):
     # Feature 008 additive: allow HITL override_items to change element unit/category/qty
     allow_unit_override: bool = Field(default=True)
     # Real-world HITL upgrades: explicit scale/unit confirmation & non-billable exclusions
-    custom_scale_factor: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    # Feature 011: scale_factor_to_m semantics (mm=0.001 .. m=1.0); bound prevents
+    # unbounded rescale -> inf quantities via model_copy bypass in intake rescale.
+    custom_scale_factor: float | None = Field(
+        default=None, ge=1e-6, le=100.0, allow_inf_nan=False
+    )
     unit_override: Literal["mm", "cm", "m", "ft", "in"] | None = None
     excluded_element_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_override_payload(self) -> "HumanDecision":
+        # Feature 011 (N-H6): forbid mixed payloads so one action can never hijack
+        # or silently discard another (e.g. reject+custom_scale_factor rescaling).
+        has_scale = self.custom_scale_factor is not None or self.unit_override is not None
         if self.action == "override_items" and self.override_boq is None:
             raise ValueError("override_boq is required when action='override_items'.")
-        if self.action == "confirm_scale" and self.custom_scale_factor is None and self.unit_override is None:
+        if self.action != "override_items" and self.override_boq is not None:
+            raise ValueError(f"override_boq is only allowed when action='override_items', not '{self.action}'.")
+        if self.action == "confirm_scale" and not has_scale:
             raise ValueError("custom_scale_factor or unit_override is required when action='confirm_scale'.")
+        if self.action != "confirm_scale" and has_scale:
+            raise ValueError(
+                "custom_scale_factor/unit_override are only allowed when "
+                f"action='confirm_scale', not '{self.action}'."
+            )
+        if self.action == "reject" and self.excluded_element_ids:
+            raise ValueError("excluded_element_ids are not allowed when action='reject'.")
+        if self.action == "reject" and self.layer_aliases:
+            raise ValueError("layer_aliases are not allowed when action='reject'.")
+        if self.custom_scale_factor is not None and self.unit_override is not None:
+            unit_map = {"mm": 0.001, "cm": 0.01, "m": 1.0, "ft": 0.3048, "in": 0.0254}
+            expected = unit_map[self.unit_override]
+            if abs(self.custom_scale_factor - expected) > 1e-9 + 1e-6 * expected:
+                raise ValueError(
+                    f"custom_scale_factor {self.custom_scale_factor} does not match "
+                    f"unit_override '{self.unit_override}' (expected {expected}); send only one."
+                )
         return self
 
 
@@ -504,6 +533,9 @@ class BOQWorkflowState(TypedDict, total=False):
     # Feature 010 additive override isolation & bridge substitution tracking
     override_validation_pending: bool
     validated_with_override: bool
+    # Feature 011 (N-H4): intake telemetry propagated for HITL drawer rendering.
+    intake_warnings: list[str]
+    intake_drops_acknowledged: bool
     bridge_substitutions: list[dict[str, Any]]
 
     # Final output & telemetry

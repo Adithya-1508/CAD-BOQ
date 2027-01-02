@@ -319,7 +319,7 @@ def test_h5_override_labeling_cache_exclusion_retry_isolation_and_selective_unre
 
 def test_cache_key_version_010_and_partition_max_items_and_gst_math() -> None:
     rates_db.init_rates_db()
-    assert state_store.ENGINE_CODE_VERSION == "010.0"
+    assert state_store.ENGINE_CODE_VERSION == "011.0"
     k12 = state_store.compute_cache_key(
         file_sha256="abc",
         rate_book_id="IN-BASE-2026",

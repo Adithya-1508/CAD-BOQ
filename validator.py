@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -26,8 +28,143 @@ TOTAL_TOLERANCE = 0.05
 QTY_TOLERANCE = 1e-3
 AUDIT_BATCH_SIZE = 20
 NON_RETRYABLE_ERROR_CODES = frozenset(
-    {"SCALE_UNKNOWN_REVIEW", "CATALOG_MISS_REVIEW", "CURRENCY_MISMATCH", "NO_ELEMENTS_REVIEW"}
+    {
+        "SCALE_UNKNOWN_REVIEW",
+        "CATALOG_MISS_REVIEW",
+        "CURRENCY_MISMATCH",
+        "NO_ELEMENTS_REVIEW",
+        # Feature 011 (N-H4): intake drops are a human decision, never auto-approved
+        # and never fixed by an estimator retry (geometry is simply absent).
+        "INTAKE_DROPS_REVIEW",
+    }
 )
+
+# Feature 011 (N-H4, verifier repair): DEFAULT-DENY telemetry gate. Every
+# intake warning gates the BOQ to HITL unless its code is on the explicit
+# benign allowlist below (informational telemetry where nothing was dropped,
+# skipped, capped, downgraded or left ambiguous). Unknown/new warning codes
+# therefore fail safe and gate. Adding a benign code requires proving the
+# warning cannot hide missing/altered geometry or OCR.
+_BENIGN_INTAKE_WARNING_CODES = frozenset(
+    {
+        "DOUBLE_LINE_WALLS_MERGED",
+        "HYBRID_PDF_OCR_TRIGGERED",
+        "FIRM_ALIAS_APPLIED",
+        "NESTED_BLOCKS_EXPANDED",
+        "ROOM_HOLE_SUBTRACTED",
+        "ROOM_OVERLAP_DEDUPLICATED",
+        "SCALE_DIM_DUPLICATES_IGNORED",
+        "SCALE_CONFIRMED_BY_HUMAN",
+        "SOFT_NON_BILLABLE_TOKEN_OVERRIDDEN",
+    }
+)
+# Benign free-text warnings (no CODE: prefix), matched by exact prefix.
+_BENIGN_INTAKE_WARNING_PREFIXES = (
+    "IS 1200:",
+    "Polygonized ",
+    "Mixed PDF:",
+    "Converted from .dwg",
+)
+_WARNING_CODE_RE = re.compile(r"^([A-Z][A-Z0-9_]+):")
+# VECTOR_PDF_OCR_SKIPPED is benign only when there was no embedded raster to
+# OCR (embedded_image_count == 0); with images below the hybrid threshold it
+# gates, since raster content may carry unextracted callouts.
+_VECTOR_OCR_SKIPPED_ZERO_IMAGES_RE = re.compile(r"\b0 image\(s\)|embedded_image_count=0\b")
+
+# Owner decision (PR #2 residual): skipped non-billable inserts/geometry are
+# routine content on real drawings (furniture blocks, excluded-layer
+# drafting), so gating on any occurrence trains rubber-stamping and destroys
+# the gate's signal. They are benign up to a magnitude threshold and gate
+# above it: mass skipping means the drawing's layer conventions differ from
+# intake's assumptions, which is exactly when a human must look. The warning
+# itself always remains in intake_warnings (drawer-visible with samples);
+# only the forced HITL interrupt is thresholded. Env-tunable; the env keys
+# are in state_store.ENGINE_ENV_KEYS so a threshold change cannot serve a
+# BOQ cached under the old gate.
+NON_BILLABLE_INSERTS_BENIGN_MAX = 20
+NON_BILLABLE_GEOM_BENIGN_MAX = 50
+_BENIGN_SKIP_THRESHOLDS = {
+    "NON_BILLABLE_INSERTS_SKIPPED": (
+        "NON_BILLABLE_INSERTS_BENIGN_MAX",
+        NON_BILLABLE_INSERTS_BENIGN_MAX,
+    ),
+    "NON_BILLABLE_GEOM_SKIPPED": (
+        "NON_BILLABLE_GEOM_BENIGN_MAX",
+        NON_BILLABLE_GEOM_BENIGN_MAX,
+    ),
+}
+# Anchored to the producer format ("CODE: skipped N ...") so a count buried
+# in layer/sample text later in the warning can never be read as the total.
+# The count must be a plain integer followed by whitespace: "skipped 20.5"
+# or "skipped many" do not parse and gate (fail safe).
+_SKIPPED_COUNT_RE = re.compile(
+    r"^(NON_BILLABLE_(?:INSERTS|GEOM)_SKIPPED): skipped ([0-9]+)(?=\s)"
+)
+
+
+def _benign_skip_threshold(code: str) -> int:
+    env_key, default = _BENIGN_SKIP_THRESHOLDS[code]
+    raw = os.getenv(env_key, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        # Misconfigured threshold fails safe: gate on any skip rather than
+        # silently widening the benign allowance or crashing validation.
+        return 0
+
+
+def _is_benign_intake_warning(warning: str) -> bool:
+    text = str(warning).strip()
+    if text.startswith(_BENIGN_INTAKE_WARNING_PREFIXES):
+        return True
+    m = _WARNING_CODE_RE.match(text)
+    if not m:
+        return False
+    code = m.group(1)
+    if code == "VECTOR_PDF_OCR_SKIPPED":
+        return bool(_VECTOR_OCR_SKIPPED_ZERO_IMAGES_RE.search(text))
+    if code in _BENIGN_SKIP_THRESHOLDS:
+        # Magnitude-thresholded in intake_drop_warnings (counts aggregate
+        # across warnings of the same code); never benign by code alone.
+        return False
+    return code in _BENIGN_INTAKE_WARNING_CODES
+
+
+def intake_drop_warnings(warnings: list[str] | None) -> list[str]:
+    """Return intake warnings that must gate the BOQ to HITL (default-deny)."""
+    items = [str(w) for w in (warnings or [])]
+    # Aggregate skipped counts per thresholded code over distinct warnings
+    # (exact duplicates are the same aggregated event propagated twice, not
+    # two events; distinct warnings summing over the threshold gate, so
+    # splitting a mass skip across warnings cannot evade the gate).
+    totals: dict[str, int] = {}
+    unparseable: set[str] = set()
+    for text in dict.fromkeys(w.strip() for w in items):
+        m = _WARNING_CODE_RE.match(text)
+        if not m or m.group(1) not in _BENIGN_SKIP_THRESHOLDS:
+            continue
+        code = m.group(1)
+        count_match = _SKIPPED_COUNT_RE.match(text)
+        if count_match is None:
+            unparseable.add(code)
+        else:
+            totals[code] = totals.get(code, 0) + int(count_match.group(2))
+    gating_skip_codes = {
+        code
+        for code in _BENIGN_SKIP_THRESHOLDS
+        if code in unparseable or totals.get(code, 0) > _benign_skip_threshold(code)
+    }
+
+    def _gates(warning: str) -> bool:
+        text = warning.strip()
+        m = _WARNING_CODE_RE.match(text)
+        if m and m.group(1) in _BENIGN_SKIP_THRESHOLDS:
+            return m.group(1) in gating_skip_codes
+        return not _is_benign_intake_warning(text)
+
+    return [w for w in items if _gates(w)]
 
 
 def _q2(val: Decimal) -> float:
@@ -49,6 +186,7 @@ def run_deterministic_validation(
     unresolved_elements: list[str] | None = None,
     excluded_element_ids: list[str] | None = None,
     enable_wastage: bool | None = None,
+    intake_drops_acknowledged: bool = False,
 ) -> tuple[bool, list[ValidationIssue], float, float]:
     """Run exact arithmetic (incl. wastage + GST modes), inventory truth, rate-DB, assembly & coverage checks."""
     issues: list[ValidationIssue] = []
@@ -129,6 +267,28 @@ def run_deterministic_validation(
                     f"Human reviewer excluded {len(excluded_set)} non-billable element(s): "
                     f"{', '.join(sorted(excluded_set))}."
                 ),
+            )
+        )
+
+    # Feature 011 (N-H4): drop/collapse/OCR-skip and scale/dimension-anomaly
+    # telemetry (e.g. SCALE_AUTO_NORMALIZED) is a HITL gate, not a footnote.
+    # Threshold is any such warning: dropped geometry cannot be priced or
+    # retried back into existence, and a re-derived scale must be confirmed,
+    # so a human must acknowledge the shortfall/anomaly.
+    drop_warns = intake_drop_warnings(list(inventory.warnings or []))
+    if drop_warns and not intake_drops_acknowledged:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INTAKE_DROPS_REVIEW",
+                message=(
+                    "Intake dropped/skipped geometry or OCR, or reported "
+                    f"scale/dimension anomalies ({len(drop_warns)} warning(s)); "
+                    "BOQ may undercount or be mis-scaled and requires human "
+                    "review: " + "; ".join(drop_warns)
+                ),
+                expected="human acknowledgement of intake drops/anomalies",
+                actual=f"{len(drop_warns)} gating warning(s)",
             )
         )
 
@@ -291,6 +451,24 @@ def run_deterministic_validation(
                         ),
                     )
                 )
+
+        # Feature 011 (N-H5): an excluded element must never be billed, directly
+        # or as an assembly parent.
+        if item.element_id in excluded_set or (
+            item.parent_element_id is not None and item.parent_element_id in excluded_set
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="EXCLUDED_ELEMENT_BILLED",
+                    item_no=item.item_no,
+                    message=(
+                        f"Item {item.item_no}: element "
+                        f"'{item.parent_element_id or item.element_id}' was excluded as "
+                        "non-billable but is billed in the BOQ."
+                    ),
+                )
+            )
 
         # 1. Exact line arithmetic: (qty + wastage_qty) * unit_rate == total_price
         billable_qty = _q4(Decimal(str(item.quantity)) + Decimal(str(item.wastage_qty)))
@@ -891,6 +1069,7 @@ def validate_boq(
     unresolved_elements: list[str] | None = None,
     excluded_element_ids: list[str] | None = None,
     enable_wastage: bool | None = None,
+    intake_drops_acknowledged: bool = False,
 ) -> ValidationReport:
     """Execute the full Validator Gate: pure Python checks first, then optional batched LLM audit."""
     math_passed, issues, recomputed_sub, recomputed_grand = run_deterministic_validation(
@@ -903,6 +1082,7 @@ def validate_boq(
         unresolved_elements=unresolved_elements,
         excluded_element_ids=excluded_element_ids,
         enable_wastage=enable_wastage,
+        intake_drops_acknowledged=intake_drops_acknowledged,
     )
 
     if not math_passed:
@@ -914,6 +1094,7 @@ def validate_boq(
             recomputed_subtotal=recomputed_sub,
             recomputed_grand_total=recomputed_grand,
             audit_summary="Skipped LLM semantic audit because deterministic validation failed.",
+            intake_warnings=list(inventory.warnings or []),
         )
 
     if not run_llm_audit:
@@ -925,6 +1106,7 @@ def validate_boq(
             recomputed_subtotal=recomputed_sub,
             recomputed_grand_total=recomputed_grand,
             audit_summary="Deterministic validation passed (LLM semantic audit skipped).",
+            intake_warnings=list(inventory.warnings or []),
         )
 
     audit = run_llm_semantic_audit(inventory, boq)
@@ -939,6 +1121,7 @@ def validate_boq(
         recomputed_subtotal=recomputed_sub,
         recomputed_grand_total=recomputed_grand,
         audit_summary=audit.summary or ("Semantic audit passed." if llm_ok else "Semantic audit flagged issues."),
+        intake_warnings=list(inventory.warnings or []),
     )
 
 

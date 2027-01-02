@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import logging
 import os
 import sqlite3
 import uuid
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,7 +27,7 @@ from langgraph.graph import END, START, StateGraph
 
 from boq_agent import run_boq_estimator
 from export_xlsx import _safe_excel_text, build_boq_workbook
-from gpu_guard import flush_cuda_cache, get_vram_snapshot, safe_env_int
+from gpu_guard import flush_cuda_cache, get_vram_snapshot, gpu_guard, safe_env_float, safe_env_int
 from intake_chain import intake_chain, rescale_raw_inventory
 from overlay_renderer import render_traceability_overlay
 from rates_db import DEFAULT_RATE_BOOK_ID, get_rate_book, list_rate_books
@@ -46,6 +48,7 @@ from state_store import (
 )
 from validator import (
     extract_failing_item_nos,
+    intake_drop_warnings,
     format_validation_errors,
     has_non_retryable_error,
     validate_boq,
@@ -69,16 +72,97 @@ def _create_checkpointer(checkpointer_type: str | None = None):
     return MemorySaver()
 
 
+def _q2(val: Decimal) -> float:
+    return float(val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _strip_excluded_from_boq(boq: BOQEstimate, excluded_ids: list[str] | set[str]) -> BOQEstimate:
+    """Feature 011 (N-H5): remove excluded elements (direct or assembly parent)
+    from a BOQ and deterministically recompute totals. No-op if none billed."""
+    excluded = set(excluded_ids or [])
+    if not excluded:
+        return boq
+    kept = [
+        it
+        for it in boq.items
+        if it.element_id not in excluded and (it.parent_element_id or "") not in excluded
+    ]
+    if len(kept) == len(boq.items):
+        return boq
+    kept = [it.model_copy(update={"item_no": idx}) for idx, it in enumerate(kept, start=1)]
+    subtotal = _q2(sum((Decimal(str(it.total_price)) for it in kept), Decimal("0")))
+    contingency = _q2(Decimal(str(subtotal)) * Decimal(str(boq.contingency_pct)) / Decimal("100"))
+    tax_pct = boq.tax_pct
+    if boq.gst_mode == "category_slab":
+        tax = _q2(sum((Decimal(str(it.gst_amount)) for it in kept), Decimal("0")))
+        # Effective rate must follow the kept lines (Codex P2, PR #2):
+        # retaining the pre-exclusion rate fails GST_PCT_MISMATCH on
+        # override and exports an inconsistent rate on approve.
+        taxable_base = Decimal(str(subtotal)) + Decimal(str(contingency))
+        tax_pct = _q2(Decimal(str(tax)) * Decimal("100") / taxable_base) if taxable_base > 0 else 0.0
+    else:
+        tax = _q2(
+            (Decimal(str(subtotal)) + Decimal(str(contingency)))
+            * Decimal(str(boq.tax_pct))
+            / Decimal("100")
+        )
+    grand = _q2(Decimal(str(subtotal)) + Decimal(str(contingency)) + Decimal(str(tax)))
+    assumptions = list(boq.assumptions)
+    note = f"HITL excluded non-billable element(s): {', '.join(sorted(excluded))}."
+    if note not in assumptions:
+        assumptions.append(note)
+    return boq.model_copy(
+        update={
+            "items": kept,
+            "subtotal": subtotal,
+            "contingency_amount": contingency,
+            "tax_pct": tax_pct,
+            "tax_amount": tax,
+            "grand_total": grand,
+            "assumptions": assumptions,
+        }
+    )
+
+
+def _commit_layer_aliases(decision: HumanDecision, client_id: str) -> None:
+    """Persist firm layer aliases (bumping alias_revision).
+
+    Callers must invoke this only after the decision itself has been
+    validated: a rejected decision (e.g. out-of-range confirm_scale, or
+    approve whose exclusions empty the BOQ) must not write aliases or
+    bump alias_revision as a side effect.
+    """
+    for alias in decision.layer_aliases:
+        add_layer_alias(
+            layer_pattern=alias.layer_pattern,
+            category=alias.category,
+            subtype=alias.subtype,
+            default_rate_code=alias.default_rate_code,
+            reviewer=decision.reviewer,
+            notes=alias.notes or decision.notes,
+            client_id=alias.client_id or client_id,
+        )
+
+
 def _run_intake_node(state: BOQWorkflowState) -> dict[str, Any]:
     req = IntakeRequest(
         file_path=state["file_path"],
         run_vision=bool(state.get("run_vision", True)),
         client_id=state.get("client_id", "default"),
     )
-    inv: RawCADInventory = intake_chain.invoke(req)
+    # Unified GPU exclusion (011 verifier repair): re-enters the semaphore
+    # already held by the job thread via gpu_guard.run_blocking; when the
+    # workflow runs outside a job it acquires it, excluding /parse intake.
+    with gpu_guard.thread_semaphore.hold(
+        timeout=safe_env_float("GPU_EXCLUSION_TIMEOUT_SEC", 600.0, min_val=0.01)
+    ):
+        inv: RawCADInventory = intake_chain.invoke(req)
     vram = flush_cuda_cache(stage="post_intake_node")
     return {
         "raw_inventory": inv.model_dump(),
+        # Feature 011 (N-H4): surface intake telemetry in state for HITL drawer.
+        "intake_warnings": list(inv.warnings or []),
+        "intake_drops_acknowledged": False,
         "vram_peaks_mb": [vram],
         "execution_log": [
             f"intake_node: parsed {inv.drawing_type}, units={inv.units_detected}, elements={len(inv.elements)}"
@@ -88,6 +172,14 @@ def _run_intake_node(state: BOQWorkflowState) -> dict[str, Any]:
 
 def _run_boq_estimator_node(state: BOQWorkflowState) -> dict[str, Any]:
     inv = RawCADInventory.model_validate(state["raw_inventory"])
+    # Feature 011 (N-H5): exclusions are honoured by the estimator itself --
+    # excluded elements are removed from the inventory it sees (boq_agent has
+    # no exclusion parameter), so reestimate/confirm_scale cannot re-bill them.
+    excluded_ids = sorted(set(state.get("excluded_element_ids") or []))
+    if excluded_ids:
+        inv = inv.model_copy(
+            update={"elements": [el for el in inv.elements if el.element_id not in set(excluded_ids)]}
+        )
     prior_errors = state.get("validation_errors", [])
     retry_count = int(state.get("retry_count", 0))
     if prior_errors:
@@ -96,6 +188,10 @@ def _run_boq_estimator_node(state: BOQWorkflowState) -> dict[str, Any]:
     rate_book_id = state.get("rate_book_id", DEFAULT_RATE_BOOK_ID)
     repair_item_nos = state.get("repair_target_item_nos", []) if prior_errors else []
     existing_boq = state.get("boq_draft") if prior_errors else None
+    if existing_boq and excluded_ids:
+        existing_boq = _strip_excluded_from_boq(
+            BOQEstimate.model_validate(existing_boq), excluded_ids
+        ).model_dump()
 
     out = run_boq_estimator(
         inv,
@@ -111,6 +207,16 @@ def _run_boq_estimator_node(state: BOQWorkflowState) -> dict[str, Any]:
         existing_boq=existing_boq,
         repair_item_nos=repair_item_nos,
     )
+    if excluded_ids and out.get("boq_draft"):
+        out = {
+            **out,
+            "boq_draft": _strip_excluded_from_boq(
+                BOQEstimate.model_validate(out["boq_draft"]), excluded_ids
+            ).model_dump(),
+            "unresolved_elements": [
+                eid for eid in (out.get("unresolved_elements") or []) if eid not in set(excluded_ids)
+            ],
+        }
     vram = flush_cuda_cache(stage=f"post_boq_estimator_retry_{retry_count}")
     unresolved_count = len(out.get("unresolved_elements") or [])
     part_count = len(out.get("partitions") or [])
@@ -121,6 +227,10 @@ def _run_boq_estimator_node(state: BOQWorkflowState) -> dict[str, Any]:
         "override_validation_pending": False,
         "overridden_element_ids": [],
         "validated_with_override": False,
+        "excluded_element_ids": excluded_ids,
+        "intake_warnings": list(inv.warnings or []),
+        # A fresh estimate has not had its intake drops acknowledged yet.
+        "intake_drops_acknowledged": False,
         "vram_peaks_mb": [vram],
         "execution_log": [
             f"boq_estimator_node: mode={out['agent_mode']}, fallback={out.get('agent_fallback_used', False)}, "
@@ -156,6 +266,7 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
         unresolved_elements=unresolved,
         excluded_element_ids=excluded_ids,
         enable_wastage=bool(state.get("enable_wastage", False)),
+        intake_drops_acknowledged=bool(state.get("intake_drops_acknowledged", False)),
     )
     errors = format_validation_errors(report)
     repair_item_nos = extract_failing_item_nos(report)
@@ -186,6 +297,8 @@ def _run_validator_node(state: BOQWorkflowState) -> dict[str, Any]:
         "requires_human_approval": needs_hitl,
         "override_validation_pending": False,
         "validated_with_override": bool(allow_override and report.passed),
+        "excluded_element_ids": sorted(set(excluded_ids)),
+        "intake_warnings": list(inv.warnings or []),
         "overlay_artifacts": overlay_artifacts,
         "vram_peaks_mb": [vram],
         "execution_log": [
@@ -201,60 +314,99 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
     decision = HumanDecision.model_validate(raw_decision)
     client_id = state.get("client_id", "default")
     thread_id = state.get("thread_id", "boq-run")
+    # Feature 011 (N-H5): exclusions accumulate across HITL rounds and survive
+    # reestimate/confirm_scale; they are never silently cleared or re-billed.
+    excluded_ids = sorted(
+        set(state.get("excluded_element_ids") or []) | set(decision.excluded_element_ids or [])
+    )
+    inv_warnings = list((state.get("raw_inventory") or {}).get("warnings") or [])
 
     updates: dict[str, Any] = {
         "human_decision": decision.model_dump(),
         "requires_human_approval": False,
+        "excluded_element_ids": excluded_ids,
+        "intake_warnings": inv_warnings,
         "execution_log": [
             f"human_approval: action={decision.action}, reviewer={decision.reviewer}, notes={decision.notes}"
         ],
     }
 
-    # Feature 003: Persist firm layer aliases atomically (bumping alias_revision).
-    if decision.layer_aliases:
-        for alias in decision.layer_aliases:
-            add_layer_alias(
-                layer_pattern=alias.layer_pattern,
-                category=alias.category,
-                subtype=alias.subtype,
-                default_rate_code=alias.default_rate_code,
-                reviewer=decision.reviewer,
-                notes=alias.notes or decision.notes,
-                client_id=alias.client_id or client_id,
-            )
+    # Feature 003/011 review repair: layer aliases are committed via
+    # _commit_layer_aliases only AFTER the decision validates (confirm_scale
+    # ratio + rescaled RawCADInventory, non-empty approve, present
+    # override_boq). Schema forbids aliases on reject; they never trigger
+    # another action (N-H6).
 
-    if (
-        decision.action == "confirm_scale"
-        or decision.custom_scale_factor is not None
-        or decision.unit_override is not None
-    ):
+    # Feature 011 (N-H6): confirm_scale ONLY for its own action. Schema already
+    # rejects scale fields on other actions; routing mirrors this exactly.
+    if decision.action == "confirm_scale":
         cur_inv = RawCADInventory.model_validate(state["raw_inventory"])
+        unit_map = {"mm": 0.001, "cm": 0.01, "m": 1.0, "ft": 0.3048, "in": 0.0254}
+        new_scale = (
+            decision.custom_scale_factor
+            if decision.custom_scale_factor is not None
+            else unit_map.get(decision.unit_override or "")
+        )
+        old_scale = float(cur_inv.scale_factor_to_m or 1.0)
+        ratio = (new_scale / old_scale) if new_scale else math.inf
+        if (
+            new_scale is None
+            or not math.isfinite(ratio)
+            or ratio > 1e6
+            or ratio < 1e-6
+        ):
+            updates["final_status"] = "failed"
+            updates["validation_errors"] = [
+                f"[INVALID_SCALE] rescale ratio {ratio!r} is outside the sane "
+                "range [1e-6, 1e6]; refusing to produce unbounded quantities."
+            ]
+            updates["execution_log"].append("human_approval: rejected out-of-range rescale")
+            return updates
         rescaled = rescale_raw_inventory(
             cur_inv,
             custom_scale_factor=decision.custom_scale_factor,
             unit_override=decision.unit_override,
             reviewer=decision.reviewer,
         )
+        # rescale uses model_copy (validation bypass): re-validate so inf/nan
+        # quantities can never enter state.
+        try:
+            rescaled = RawCADInventory.model_validate(rescaled.model_dump())
+        except Exception as exc:
+            updates["final_status"] = "failed"
+            updates["validation_errors"] = [f"[INVALID_SCALE] rescaled inventory invalid: {exc}"]
+            updates["execution_log"].append("human_approval: rejected invalid rescaled inventory")
+            return updates
         updates["raw_inventory"] = rescaled.model_dump()
+        updates["intake_warnings"] = list(rescaled.warnings or [])
         updates["retry_count"] = 0
         updates["validation_errors"] = []
         updates["repair_target_item_nos"] = []
-        updates["unresolved_elements"] = []
+        updates["unresolved_elements"] = [
+            eid
+            for eid in (state.get("unresolved_elements") or [])
+            if eid not in set(excluded_ids)
+        ]
         updates["catalog_miss_hints"] = {}
         updates["overridden_element_ids"] = []
         updates["override_validation_pending"] = False
         updates["validated_with_override"] = False
-        updates["execution_log"] = [
+        updates["intake_drops_acknowledged"] = False
+        # Ratio and rescaled inventory validated above: only now may the
+        # alias DB commit (and alias_revision bump) happen.
+        _commit_layer_aliases(decision, client_id)
+        updates["execution_log"].append(
             f"human_approval: rescaled inventory to units={rescaled.units_detected}, "
-            f"scale_factor_to_m={rescaled.scale_factor_to_m} (routing back to boq_estimator_node)"
-        ]
+            f"scale_factor_to_m={rescaled.scale_factor_to_m} (routing back to boq_estimator_node); "
+            f"excluded retained: {excluded_ids}"
+        )
         return updates
 
     if decision.action == "override_items":
         if decision.override_boq is None:
             updates["final_status"] = "failed"
             updates["validation_errors"] = ["[INVALID_OVERRIDE] override_boq is required when action='override_items'."]
-            updates["execution_log"] = ["human_approval: rejected empty override_boq (preventing retry loop)"]
+            updates["execution_log"].append("human_approval: rejected empty override_boq (preventing retry loop)")
             return updates
         prev_items = {it["element_id"]: it for it in (state.get("boq_draft") or {}).get("items", [])}
         corr_entries: list[dict[str, Any]] = []
@@ -294,35 +446,38 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
                 notes=decision.notes,
                 client_id=client_id,
             )
-        # Feature 010 (#9): Selectively clear ONLY unresolved elements actually present in override_boq
-        # or explicitly excluded as non-billable by the QS reviewer.
+        # Feature 011 (N-H5): exclusions win over override_boq contents -- an
+        # excluded element present in the override is stripped, not re-billed
+        # and not un-excluded.
         resolved_ids = {
             (it.parent_element_id or it.element_id) for it in decision.override_boq.items
-        }
-        excluded_ids = sorted(
-            (set(state.get("excluded_element_ids") or []) | set(decision.excluded_element_ids or []))
-            - resolved_ids
-        )
-        excluded_set = set(excluded_ids)
+        } - set(excluded_ids)
         remaining_unresolved = [
             eid
             for eid in (state.get("unresolved_elements") or [])
-            if eid not in resolved_ids and eid not in excluded_set
+            if eid not in resolved_ids and eid not in set(excluded_ids)
         ]
-        override_boq_dump = decision.override_boq.model_dump()
+        override_boq = _strip_excluded_from_boq(decision.override_boq, excluded_ids)
+        override_boq_dump = override_boq.model_dump()
         if excluded_ids:
             excl_note = f"HITL excluded non-billable element(s): {', '.join(excluded_ids)}."
             assumptions = list(override_boq_dump.get("assumptions") or [])
             if excl_note not in assumptions:
                 assumptions.append(excl_note)
             override_boq_dump["assumptions"] = assumptions
-            updates["execution_log"] = [
+            updates["execution_log"].append(
                 f"human_approval: excluded {len(excluded_ids)} non-billable element(s): {', '.join(excluded_ids)}"
-            ]
+            )
         updates["boq_draft"] = override_boq_dump
-        updates["overridden_element_ids"] = sorted(set(overridden_ids))
-        updates["excluded_element_ids"] = excluded_ids
+        # Feature 011 (second-round override trap): union with prior rounds so
+        # resubmitting the same approved rate stays overridden instead of
+        # failing closed forever because it no longer differs from boq_draft.
+        updates["overridden_element_ids"] = sorted(
+            set(state.get("overridden_element_ids") or []) | set(overridden_ids)
+        )
         updates["override_validation_pending"] = True
+        # Submitting an explicit human BOQ acknowledges intake drops shown in HITL.
+        updates["intake_drops_acknowledged"] = True
         updates["validation_errors"] = []
         updates["repair_target_item_nos"] = []
         updates["unresolved_elements"] = remaining_unresolved
@@ -333,11 +488,73 @@ def _run_human_approval_node(state: BOQWorkflowState) -> dict[str, Any]:
         updates["overridden_element_ids"] = []
         updates["override_validation_pending"] = False
         updates["validated_with_override"] = False
+        updates["intake_drops_acknowledged"] = False
+        updates["unresolved_elements"] = [
+            eid
+            for eid in (state.get("unresolved_elements") or [])
+            if eid not in set(excluded_ids)
+        ]
     elif decision.action == "reject":
         updates["override_validation_pending"] = False
         updates["final_status"] = "rejected"
-    else:
+    else:  # approve
         updates["override_validation_pending"] = False
+        # Approving after HITL acknowledges intake drops (labelled override).
+        updates["intake_drops_acknowledged"] = True
+        # Feature 011 (N-H5 + review repair): approve+exclusions is applied,
+        # not ignored -- strip excluded items, recompute totals, drop the
+        # excluded ids from unresolved, and route through validator_node
+        # (see _route_after_human) so the stripped BOQ/report are re-checked
+        # instead of finalizing on the stale pre-exclusion report.
+        if excluded_ids:
+            remaining_unresolved = [
+                eid
+                for eid in (state.get("unresolved_elements") or [])
+                if eid not in set(excluded_ids)
+            ]
+            unresolved_changed = remaining_unresolved != list(
+                state.get("unresolved_elements") or []
+            )
+            updates["unresolved_elements"] = remaining_unresolved
+            boq_draft = state.get("boq_draft") or {}
+            stripped = (
+                _strip_excluded_from_boq(
+                    BOQEstimate.model_validate(boq_draft), excluded_ids
+                )
+                if boq_draft
+                else None
+            )
+            if stripped is None or not stripped.items:
+                # Empty-after-exclusion must never silently finalize (the
+                # validator passes an all-excluded empty BOQ), and a
+                # rejected approve must not commit layer aliases.
+                updates["final_status"] = "failed"
+                updates["validation_errors"] = [
+                    "[EMPTY_BOQ] approve with excluded_element_ids "
+                    f"{excluded_ids} leaves no billable BOQ items; "
+                    "refusing to finalize an empty BOQ."
+                ]
+                updates["execution_log"].append(
+                    "human_approval: rejected approve with exclusions "
+                    f"leaving empty BOQ: {', '.join(excluded_ids)}"
+                )
+                return updates
+            items_changed = len(stripped.items) != len(boq_draft.get("items") or [])
+            updates["boq_draft"] = stripped.model_dump()
+            updates["execution_log"].append(
+                f"human_approval: approve with exclusions applied: {', '.join(excluded_ids)}"
+            )
+            if decision.excluded_element_ids or items_changed or unresolved_changed:
+                # Pre-exclusion report is stale for the stripped BOQ.
+                # Clearing it (plus the decision's excluded ids) is the
+                # signal _route_after_human uses to re-validate; a later
+                # plain approve after that validation finalizes instead
+                # of looping validator -> HITL -> approve forever.
+                updates["validation_report"] = {}
+                updates["validation_errors"] = []
+    # Decision validated (confirm_scale returns earlier, after its own
+    # validation; empty approve / empty override return before here).
+    _commit_layer_aliases(decision, client_id)
     return updates
 
 
@@ -365,11 +582,24 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
     decision = state.get("human_decision") or {}
     validated_with_override = bool(state.get("validated_with_override", False))
     used_override_action = decision.get("action") == "override_items"
+    excluded_ids_final = sorted(set(state.get("excluded_element_ids") or []))
+    intake_warnings_final = list(
+        state.get("intake_warnings") or (inv.warnings if inv is not None else []) or []
+    )
+    has_intake_drops = bool(intake_drop_warnings(intake_warnings_final))
     # Feature 010 (C1 Option A / H5): Every override_items completion (and any failed-validation approve)
     # terminates as approved_with_override and is strictly excluded from run_cache.
+    # Feature 011 (N-H4/N-H5): exclusions and intake drops likewise never carry
+    # the plain "approved" label.
     final_status: Literal["approved", "approved_with_override"] = (
         "approved"
-        if (validation_ok and not validated_with_override and not used_override_action)
+        if (
+            validation_ok
+            and not validated_with_override
+            and not used_override_action
+            and not excluded_ids_final
+            and not has_intake_drops
+        )
         else "approved_with_override"
     )
 
@@ -387,6 +617,8 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         "boq": boq.model_dump(),
         "validation_report": state.get("validation_report"),
         "human_decision": state.get("human_decision"),
+        "intake_warnings": intake_warnings_final,
+        "excluded_element_ids": excluded_ids_final,
         "agent_todos": state.get("agent_todos", []),
         "agent_fallback_used": bool(state.get("agent_fallback_used", False)),
         "bridge_substitutions": state.get("bridge_substitutions", []),
@@ -501,6 +733,7 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
         and not used_override_action
         and not unresolved
         and not excluded_ids
+        and not has_intake_drops
         and not human_rescaled
         and bool(boq.items)
         and not bool(state.get("requires_human_approval", False))
@@ -541,6 +774,8 @@ def _run_finalize_node(state: BOQWorkflowState) -> dict[str, Any]:
 
     return {
         "final_status": final_status,
+        "intake_warnings": intake_warnings_final,
+        "excluded_element_ids": excluded_ids_final,
         "file_sha256": file_sha,
         "output_artifacts": artifacts,
         "overlay_artifacts": {"svg": str(svg_path)},
@@ -570,15 +805,25 @@ def _route_after_validator(
 def _route_after_human(
     state: BOQWorkflowState,
 ) -> Literal["finalize_node", "validator_node", "boq_estimator_node", "__end__"]:
+    # Feature 011 (N-H6): route on action alone; scale fields on other actions
+    # are rejected by schema and must never hijack routing here either.
+    if state.get("final_status") in ("failed", "rejected"):
+        return END
     decision = state.get("human_decision") or {}
     action = decision.get("action", "approve")
-    if (
-        action == "confirm_scale"
-        or decision.get("custom_scale_factor") is not None
-        or decision.get("unit_override") is not None
-    ):
+    if action == "confirm_scale":
         return "boq_estimator_node"
     if action == "approve":
+        # Approve carrying NEW exclusions (or exclusions the human node
+        # just applied, which clears the stale validation_report) must be
+        # re-validated on the stripped BOQ before finalize. A subsequent
+        # plain approve -- exclusions already in state, fresh report
+        # present -- finalizes (approved_with_override), so a still-failing
+        # report cannot trap the thread in validator -> HITL -> approve.
+        if decision.get("excluded_element_ids"):
+            return "validator_node"
+        if state.get("excluded_element_ids") and not state.get("validation_report"):
+            return "validator_node"
         return "finalize_node"
     if action == "override_items":
         if decision.get("override_boq") is None:
@@ -719,6 +964,10 @@ def run_boq_workflow(
         "requires_human_approval": False,
         "override_validation_pending": False,
         "validated_with_override": False,
+        "excluded_element_ids": [],
+        "overridden_element_ids": [],
+        "intake_warnings": [],
+        "intake_drops_acknowledged": False,
         "bridge_substitutions": [],
         "final_status": "pending",
         "vram_peaks_mb": [],

@@ -427,7 +427,14 @@ input:focus, select:focus, textarea:focus {
   white-space: nowrap;
 }
 
-.badge-completed, .badge-approved {
+.badge-completed {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.5);
+}
+
+/* app.js badgeKey uses final_status for completed jobs. */
+.badge-approved {
   background: rgba(16, 185, 129, 0.18);
   color: #6ee7b7;
   border: 1px solid rgba(16, 185, 129, 0.5);
@@ -449,7 +456,13 @@ input:focus, select:focus, textarea:focus {
   border: 1px solid rgba(56, 189, 248, 0.5);
 }
 
-.badge-failed, .badge-rejected {
+.badge-failed {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+}
+
+.badge-rejected {
   background: rgba(239, 68, 68, 0.18);
   color: #fca5a5;
   border: 1px solid rgba(239, 68, 68, 0.5);

@@ -338,10 +338,10 @@ function renderJobsList() {
     if (job.cache_hit) badges.appendChild(makeEl("span", "badge badge-cache", "CACHE HIT"));
     const stText = job.final_status === "approved_with_override"
       ? "APPROVED WITH OVERRIDE"
-      : (job.status === "completed" ? "approved" : job.status);
+      : (job.status === "completed" ? (job.final_status || "approved") : job.status);
     const badgeKey = job.final_status === "approved_with_override"
       ? "approved_with_override"
-      : job.status;
+      : (job.status === "completed" ? (job.final_status || job.status) : job.status);
     badges.appendChild(makeEl("span", `badge badge-${badgeKey}`, stText));
     top.appendChild(badges);
 
