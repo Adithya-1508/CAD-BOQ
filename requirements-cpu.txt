@@ -32,3 +32,4 @@ nvidia-ml-py==13.620.70
 
 # --- Testing ---
 pytest==9.2.0
+pytest-timeout==2.4.0

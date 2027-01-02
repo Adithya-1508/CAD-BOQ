@@ -92,8 +92,14 @@ def _strip_excluded_from_boq(boq: BOQEstimate, excluded_ids: list[str] | set[str
     kept = [it.model_copy(update={"item_no": idx}) for idx, it in enumerate(kept, start=1)]
     subtotal = _q2(sum((Decimal(str(it.total_price)) for it in kept), Decimal("0")))
     contingency = _q2(Decimal(str(subtotal)) * Decimal(str(boq.contingency_pct)) / Decimal("100"))
+    tax_pct = boq.tax_pct
     if boq.gst_mode == "category_slab":
         tax = _q2(sum((Decimal(str(it.gst_amount)) for it in kept), Decimal("0")))
+        # Effective rate must follow the kept lines (Codex P2, PR #2):
+        # retaining the pre-exclusion rate fails GST_PCT_MISMATCH on
+        # override and exports an inconsistent rate on approve.
+        taxable_base = Decimal(str(subtotal)) + Decimal(str(contingency))
+        tax_pct = _q2(Decimal(str(tax)) * Decimal("100") / taxable_base) if taxable_base > 0 else 0.0
     else:
         tax = _q2(
             (Decimal(str(subtotal)) + Decimal(str(contingency)))
@@ -110,6 +116,7 @@ def _strip_excluded_from_boq(boq: BOQEstimate, excluded_ids: list[str] | set[str
             "items": kept,
             "subtotal": subtotal,
             "contingency_amount": contingency,
+            "tax_pct": tax_pct,
             "tax_amount": tax,
             "grand_total": grand,
             "assumptions": assumptions,
